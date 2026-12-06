@@ -62,6 +62,26 @@ mod mac {
     }
 }
 
+/// Hands freed heap pages back to the OS (the allocator keeps them cached otherwise).
+fn trim_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" { fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize; }
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0); }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessHeap() -> *mut std::ffi::c_void;
+            fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn SetProcessWorkingSetSize(p: *mut std::ffi::c_void, min: usize, max: usize) -> i32;
+        }
+        unsafe { HeapCompact(GetProcessHeap(), 0); SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+    }
+}
+
 fn close_overlays(app: &AppHandle) {
     let st = app.state::<AppState>();
     st.cancel.lock().unwrap().store(true, Ordering::Relaxed);
@@ -70,6 +90,7 @@ fn close_overlays(app: &AppHandle) {
     *st.shots.lock().unwrap() = Vec::new();
     *st.results.lock().unwrap() = HashMap::new();
     st.open.store(false, Ordering::Relaxed);
+    std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(500)); trim_memory(); });
 }
 
 /// Freezes every display: captures it at native resolution and covers it with a selection overlay.
@@ -345,7 +366,7 @@ fn main() {
                 tapslate_core::text::warm();
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
-                    if ocr.unload_if_idle(std::time::Duration::from_secs(60)) { eprintln!("[mem] OCR models unloaded after idle"); }
+                    if ocr.unload_if_idle(std::time::Duration::from_secs(60)) { trim_memory(); eprintln!("[mem] OCR models unloaded after idle"); }
                 }
             });
             TrayIconBuilder::with_id("main")
