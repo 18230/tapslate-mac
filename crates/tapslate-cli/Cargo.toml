@@ -1,0 +1,12 @@
+[package]
+name = "tapslate-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tapslate-cli"
+path = "src/main.rs"
+
+[dependencies]
+tapslate-core = { path = "../tapslate-core" }
+anyhow = "1"
