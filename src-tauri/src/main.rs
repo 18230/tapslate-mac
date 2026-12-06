@@ -132,7 +132,7 @@ fn open_settings(app: &AppHandle, perm: bool) {
     let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
         .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
-        .inner_size(520.0, 600.0).resizable(false).center().focused(true).build()
+        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build()
         .map(|w| { let _ = w.set_focus(); });
 }
 
