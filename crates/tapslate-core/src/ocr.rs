@@ -30,7 +30,10 @@ type Sess = Arc<Mutex<Session>>;
 
 fn env_num(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 /// Parallel sessions for the main recogniser, threads per session, lines per batch (tunable for benchmarks).
-fn pool_n() -> usize { env_num("TAPSLATE_POOL", 6) }
+fn cores() -> usize { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
+/// Defaults follow the core count so small laptops (4 cores) are not oversubscribed; 6 / 8 on 8+ cores.
+fn pool_n() -> usize { env_num("TAPSLATE_POOL", cores().clamp(2, 6)) }
+fn det_threads() -> usize { env_num("TAPSLATE_DET_THREADS", cores().min(8)) }
 fn rec_threads() -> usize { env_num("TAPSLATE_THREADS", 1) }
 fn batch_n() -> usize { env_num("TAPSLATE_BATCH", 4) }
 
@@ -66,7 +69,7 @@ impl Ocr {
     fn session_k(&self, name: &str, k: usize) -> Result<Sess> {
         let key = if k == 0 { name.to_string() } else { format!("{name}#{k}") };
         if let Some(s) = self.sessions.lock().unwrap().get(&key) { return Ok(s.clone()); }
-        let threads = if name == "det" { 8 } else { rec_threads() };
+        let threads = if name == "det" { det_threads() } else { rec_threads() };
         let s = Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(threads)?
             .commit_from_file(self.path(name)).map_err(|e| anyhow!("load {name}: {e}"))?;
         let s = Arc::new(Mutex::new(s));
@@ -76,7 +79,7 @@ impl Ocr {
 
     fn session(&self, name: &str) -> Result<Sess> {
         if let Some(s) = self.sessions.lock().unwrap().get(name) { return Ok(s.clone()); }
-        let threads = if name == "det" { 8 } else { rec_threads() };
+        let threads = if name == "det" { det_threads() } else { rec_threads() };
         let s = Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(threads)?
             .commit_from_file(self.path(name)).map_err(|e| anyhow!("load {name}: {e}"))?;
         let s = Arc::new(Mutex::new(s));
@@ -88,7 +91,8 @@ impl Ocr {
         if let Some(d) = self.dicts.lock().unwrap().get(name) { return Ok(d.clone()); }
         let txt = std::fs::read_to_string(self.models.dir.join(format!("{name}.txt")))?;
         let mut v = vec![String::new()];
-        v.extend(txt.split('\n').map(|s| s.to_string()));
+        // Tolerate CRLF dictionaries (git autocrlf on Windows): a stray \r would end up in every glyph.
+        v.extend(txt.split('\n').map(|s| s.strip_suffix('\r').unwrap_or(s).to_string()));
         v.push(" ".into());
         let v = Arc::new(v);
         self.dicts.lock().unwrap().insert(name.into(), v.clone());

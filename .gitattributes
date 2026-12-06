@@ -1,0 +1,3 @@
+# OCR dictionaries are index-aligned with the models: never convert line endings.
+models/** -text
+*.onnx binary
