@@ -4365,7 +4365,7 @@ dependencies = [
 
 [[package]]
 name = "tapslate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "objc2",
@@ -4384,7 +4384,7 @@ dependencies = [
 
 [[package]]
 name = "tapslate-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tapslate-core",
@@ -4392,7 +4392,7 @@ dependencies = [
 
 [[package]]
 name = "tapslate-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

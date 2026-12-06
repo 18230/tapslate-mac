@@ -87,10 +87,49 @@ pub struct Translation { pub texts: Vec<String>, pub sources: Vec<String> }
 /// Translates `texts` into `lang_name` (English name of the target language). `limits`: "_max" per item (0 = none).
 pub fn english_name_of(code: &str) -> &'static str { crate::langs::english_name(code) }
 
+fn endpoint_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") }
+}
+
+/// Sends a lightweight chat completion request to verify endpoint URL, model, and API key.
+pub fn test_connection(cfg: &LlmConfig) -> Result<()> {
+    if !cfg.is_complete() { return Err(LlmError { msg: "llm_config".into(), fatal: true }.into()); }
+    let url = endpoint_url(&cfg.base_url);
+    let body = json!({
+        "model": cfg.model.trim(),
+        "temperature": 0,
+        "max_tokens": 16,
+        "stream": false,
+        "messages": [{"role": "user", "content": "Reply with OK."}]
+    });
+    let mut resp = AGENT_TEST
+        .post(&url)
+        .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
+        .send_json(&body)
+        .map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
+    let code = resp.status().as_u16();
+    let text = resp.body_mut().with_config().limit(2 << 20).read_to_string()
+        .map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
+    if !(200..300).contains(&code) {
+        let hint = match code { 401 | 403 => "auth", 404 => "not_found", 429 => "rate", 500..=599 => "server", _ => "" };
+        let detail = serde_json::from_str::<Value>(&text).ok()
+            .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let msg = match detail {
+            Some(d) => format!("http {code} {hint}: {d}"),
+            None => format!("http {code} {hint}"),
+        };
+        return Err(LlmError { msg, fatal: true }.into());
+    }
+    let root: Value = serde_json::from_str(&text).map_err(|_| anyhow!("bad model output"))?;
+    root.pointer("/choices/0/message").ok_or_else(|| anyhow!("empty"))?;
+    Ok(())
+}
+
 pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Translation> {
     if !cfg.is_complete() { return Err(LlmError { msg: "llm_config".into(), fatal: true }.into()); }
-    let base = cfg.base_url.trim().trim_end_matches('/');
-    let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+    let url = endpoint_url(&cfg.base_url);
     let mut chunks: Vec<std::ops::Range<usize>> = vec![]; let (mut start, mut chars) = (0, 0);
     for (i, t) in texts.iter().enumerate() {
         if i > start && (i - start >= MAX_ITEMS || chars + t.len() > MAX_CHARS) { chunks.push(start..i); start = i; chars = 0; }
@@ -109,6 +148,15 @@ pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision: Opt
     for r in results { for (t, s) in r? { out.texts.push(t); out.sources.push(s); } }
     Ok(out)
 }
+
+static AGENT_TEST: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
 
 static AGENT_TEXT: Lazy<ureq::Agent> = Lazy::new(|| {
     ureq::Agent::config_builder()
@@ -250,5 +298,14 @@ mod tests {
         let out = parse(&resp, &["One".into(), "Two".into()]).unwrap();
         assert_eq!(out[0].0, "已翻译");
         assert_eq!(out[1].0, "Two");
+    }
+
+    #[test]
+    fn test_connection_rejects_incomplete_config() {
+        let cfg = LlmConfig { base_url: "".into(), api_key: "k".into(), model: "m".into() };
+        let err = test_connection(&cfg).unwrap_err();
+        assert_eq!(err.to_string(), "llm_config");
+        assert_eq!(endpoint_url("https://api.example.com/v1/"), "https://api.example.com/v1/chat/completions");
+        assert_eq!(endpoint_url("https://api.example.com/v1/chat/completions"), "https://api.example.com/v1/chat/completions");
     }
 }

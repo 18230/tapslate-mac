@@ -18,10 +18,11 @@
   input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,107,255,.18); }
   small { display: block; color: var(--muted); margin-top: 4px; }
   h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 18px 4px 0; text-transform: uppercase; letter-spacing: .02em; }
-  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 16px; }
-  button { border: 0; border-radius: 8px; padding: 8px 18px; font: inherit; color: #fff; background: var(--accent); }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 16px; }
+  button { border: 0; border-radius: 8px; padding: 8px 18px; font: inherit; color: #fff; background: var(--accent); cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
   button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
-  #msg { color: var(--muted); } #msg.err { color: #e5484d; }
+  #msg { flex: 1; color: var(--muted); font-size: 12px; } #msg.err { color: #e5484d; } #msg.ok { color: #16a34a; }
   #perm { display: none; background: #fff4e5; color: #8a4b00; border: 1px solid #ffd49a; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
   #perm .pbtns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   #perm button { padding: 6px 12px; } #perm small { color: inherit; opacity: .85; }
@@ -49,7 +50,7 @@
     <div class="row"><label data-i18n="s_model"></label><div class="f"><input id="model" placeholder="gpt-4o-mini" spellcheck="false"></div></div>
     <div class="row"><label data-i18n="s_key"></label><div class="f"><input id="api_key" type="password" spellcheck="false"><small data-i18n="s_key_hint"></small></div></div>
   </div>
-  <div class="actions"><span id="msg"></span><button id="save" data-i18n="s_save"></button></div>
+  <div class="actions"><span id="msg"></span><button id="test" class="ghost" data-i18n="s_test"></button><button id="save" data-i18n="s_save"></button></div>
 </main>
 </div>
 <script src="i18n.js"></script>
@@ -110,9 +111,26 @@ $("shortcut").addEventListener("keydown", e => {
   const code = e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : e.code;
   const v = mods.join("+") + "+" + code; $("shortcut").dataset.v = v; $("shortcut").value = pretty(v);
 });
+function errText(e) {
+  if (e === "llm_config") return t("err_llm_config");
+  if (e.includes("auth")) return t("err_auth");
+  if (e.includes("rate")) return t("err_rate");
+  if (/http 5\d\d|server/.test(e)) return t("err_server");
+  if (e.startsWith("network")) return t("err_network");
+  return t("err_generic", { e });
+}
+$("test").onclick = async () => {
+  $("test").disabled = true; $("msg").className = ""; $("msg").textContent = t("s_testing");
+  try {
+    await invoke("test_llm", { baseUrl: $("base_url").value.trim(), model: $("model").value.trim(), apiKey: $("api_key").value.trim() });
+    $("msg").className = "ok"; $("msg").textContent = t("s_test_ok");
+  } catch (e) {
+    $("msg").className = "err"; $("msg").textContent = errText(String(e));
+  } finally { $("test").disabled = false; }
+};
 $("save").onclick = async () => {
   const s = { ...cur, target_lang: $("target_lang").value, base_url: $("base_url").value.trim(), model: $("model").value.trim(), api_key: $("api_key").value.trim(), shortcut: $("shortcut").dataset.v, ui_lang: $("ui_lang").value };
-  try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = ""; $("msg").textContent = t("s_saved");
+  try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = "ok"; $("msg").textContent = t("s_saved");
     const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) });
     fitHeight(false);
     requestAnimationFrame(() => fitHeight(false));

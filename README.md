@@ -51,7 +51,7 @@ Open **Settings…** from the menu-bar icon (or click the Dock icon) to configur
 - **Shortcut**: global hotkey for region translation
 - **App language**: follow system or choose from 17 UI languages
 - **Launch at login**: optional autostart toggle
-- **Translation service**: OpenAI-compatible API base URL, model, and API key
+- **Translation service**: OpenAI-compatible API base URL, model, and API key, with a **Test** button next to **Save** to verify connectivity immediately
 
 Settings are stored locally in `~/Library/Application Support/com.tapslate.desktop/settings.json` (with `0600` permissions on Unix). No endpoint or API key is bundled in release builds.
 

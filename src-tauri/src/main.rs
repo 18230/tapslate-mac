@@ -318,6 +318,15 @@ async fn translate(app: AppHandle, index: usize, x: f64, y: f64, w: f64, h: f64,
 }
 
 #[tauri::command]
+async fn test_llm(base_url: String, model: String, api_key: String) -> Result<(), String> {
+    let cfg = tapslate_core::llm::LlmConfig { base_url, api_key, model };
+    tauri::async_runtime::spawn_blocking(move || tapslate_core::llm::test_connection(&cfg))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
     app.clipboard().write_text(text).map_err(|e| e.to_string())
@@ -421,7 +430,7 @@ fn main() {
                 None => tauri::http::Response::builder().status(404).body(vec![]).unwrap(),
             }
         })
-        .invoke_handler(tauri::generate_handler![log, overlay_ready, settings_ready, set_settings_height, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
+        .invoke_handler(tauri::generate_handler![log, overlay_ready, settings_ready, set_settings_height, set_frame, close_all, cancel_job, focus_display, translate, test_llm, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
         .setup(|app| {
             // macOS keeps the regular Dock icon: clicking it (or opening the app again) shows Settings (RunEvent::Reopen).
             let settings_path = app.path().app_config_dir()?.join("settings.json");
