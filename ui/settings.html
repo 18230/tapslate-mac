@@ -1,0 +1,79 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; --bg: #f5f6f8; --card: #fff; --line: rgba(0,0,0,.08); --muted: #6b7280; --fg: #111827; --accent: #2F6BFF; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #17181c; --card: #222329; --line: rgba(255,255,255,.08); --muted: #9ca3af; --fg: #f3f4f6; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 22px 24px 8px; }
+  header img { width: 44px; height: 44px; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; } header p { margin: 2px 0 0; color: var(--muted); }
+  main { padding: 8px 24px 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px; margin: 12px 0; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .row:last-child { border-bottom: 0; }
+  .row label { width: 120px; flex: none; }
+  .row .f { flex: 1; min-width: 0; }
+  input, select { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg); font: inherit; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,107,255,.18); }
+  small { display: block; color: var(--muted); margin-top: 4px; }
+  h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 18px 4px 0; text-transform: uppercase; letter-spacing: .02em; }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 16px; }
+  button { border: 0; border-radius: 8px; padding: 8px 18px; font: inherit; color: #fff; background: var(--accent); }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  #msg { color: var(--muted); } #msg.err { color: #e5484d; }
+  #perm { display: none; background: #fff4e5; color: #8a4b00; border: 1px solid #ffd49a; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
+  #perm button { margin-top: 8px; }
+  #shortcut { cursor: pointer; }
+</style></head>
+<body>
+<header><img src="logo.png" alt=""><div><h1>Tapslate</h1><p id="howto"></p></div></header>
+<main>
+  <div id="perm"><div data-i18n="s_perm"></div><button class="ghost" id="permbtn" data-i18n="s_perm_btn"></button></div>
+  <div class="card">
+    <div class="row"><label data-i18n="s_target"></label><div class="f"><select id="target_lang"></select></div></div>
+    <div class="row"><label data-i18n="s_shortcut"></label><div class="f"><input id="shortcut" readonly><small data-i18n="s_shortcut_hint"></small></div></div>
+    <div class="row"><label data-i18n="s_ui_lang"></label><div class="f"><select id="ui_lang"></select></div></div>
+  </div>
+  <h2 data-i18n="s_service"></h2>
+  <div class="card">
+    <div class="row"><label data-i18n="s_base"></label><div class="f"><input id="base_url" placeholder="https://api.example.com/v1" spellcheck="false"></div></div>
+    <div class="row"><label data-i18n="s_model"></label><div class="f"><input id="model" placeholder="gpt-4o-mini" spellcheck="false"></div></div>
+    <div class="row"><label data-i18n="s_key"></label><div class="f"><input id="api_key" type="password" spellcheck="false"><small data-i18n="s_key_hint"></small></div></div>
+  </div>
+  <div class="actions"><span id="msg"></span><button id="save" data-i18n="s_save"></button></div>
+</main>
+<script src="i18n.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const NAMES = { "en": "English", "zh-Hans": "简体中文", "zh-Hant": "繁體中文", "ja": "日本語", "ko": "한국어", "es": "Español", "fr": "Français", "de": "Deutsch", "pt": "Português", "ru": "Русский", "ar": "العربية", "hi": "हिन्दी", "id": "Bahasa Indonesia", "vi": "Tiếng Việt", "th": "ไทย", "tr": "Türkçe", "it": "Italiano" };
+let cur;
+function pretty(sc) { const mac = !navigator.userAgent.includes("Windows"); return mac ? sc.replace(/Alt\+/g, "⌥").replace(/(Cmd|Command|Super)\+/g, "⌘").replace(/Shift\+/g, "⇧").replace(/(Ctrl|Control)\+/g, "⌃") : sc; }
+(async () => {
+  const d = await invoke("get_settings"); cur = d.settings;
+  setLocale(d.locale); applyI18n(); document.title = t("s_title");
+  $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) });
+  for (const l of d.langs) $("target_lang").add(new Option(l.name, l.code));
+  $("ui_lang").add(new Option(t("s_auto"), "auto"));
+  for (const l of d.locales) if (Object.keys(I18N[l] || {}).length) $("ui_lang").add(new Option(NAMES[l] || l, l));
+  for (const k of ["target_lang", "base_url", "model", "api_key", "ui_lang"]) $(k).value = cur[k] || "";
+  $("shortcut").value = pretty(cur.shortcut); $("shortcut").dataset.v = cur.shortcut;
+  if (new URLSearchParams(location.search).get("perm")) $("perm").style.display = "block";
+})();
+$("permbtn").onclick = () => invoke("open_capture_settings");
+$("shortcut").addEventListener("keydown", e => {
+  e.preventDefault();
+  if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
+  const mods = []; if (e.ctrlKey) mods.push("Ctrl"); if (e.altKey) mods.push("Alt"); if (e.shiftKey) mods.push("Shift"); if (e.metaKey) mods.push("Cmd");
+  if (!mods.length) return;
+  const code = e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : e.code;
+  const v = mods.join("+") + "+" + code; $("shortcut").dataset.v = v; $("shortcut").value = pretty(v);
+});
+$("save").onclick = async () => {
+  const s = { ...cur, target_lang: $("target_lang").value, base_url: $("base_url").value.trim(), model: $("model").value.trim(), api_key: $("api_key").value.trim(), shortcut: $("shortcut").dataset.v, ui_lang: $("ui_lang").value };
+  try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = ""; $("msg").textContent = t("s_saved");
+    if (s.ui_lang !== "auto" || true) { const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) }); }
+  } catch (e) { $("msg").className = "err"; $("msg").textContent = String(e); }
+};
+</script>
+</body></html>

@@ -1,0 +1,134 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; user-select: none; -webkit-user-select: none;
+    font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #stage { position: fixed; inset: 0; cursor: crosshair; }
+  #shot { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #dim { position: absolute; inset: 0; background: rgba(8, 12, 24, .42); }
+  #sel { position: absolute; display: none; outline: 1.5px solid #fff; box-shadow: 0 0 0 100000px rgba(8, 12, 24, .42), 0 0 0 3px rgba(47,107,255,.55); overflow: hidden; }
+  #sel.work { outline-color: #8FE3FF; box-shadow: 0 0 0 100000px rgba(8, 12, 24, .5), 0 0 18px 2px rgba(143,227,255,.55); }
+  #scan { position: absolute; left: 0; right: 0; height: 38%; top: -40%; display: none;
+    background: linear-gradient(180deg, rgba(143,227,255,0) 0%, rgba(143,227,255,.10) 70%, rgba(143,227,255,.35) 97%, #E6FAFF 100%);
+    border-bottom: 2px solid #8FE3FF; filter: drop-shadow(0 0 6px rgba(143,227,255,.9)); animation: scan 1.6s cubic-bezier(.45,.05,.55,.95) infinite; }
+  @keyframes scan { from { top: -40%; } to { top: 100%; } }
+  #pill { position: absolute; left: 50%; top: 28px; transform: translateX(-50%); padding: 8px 16px; border-radius: 999px; color: #fff;
+    background: rgba(20, 24, 36, .82); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); white-space: nowrap; box-shadow: 0 6px 24px rgba(0,0,0,.25);
+    display: flex; gap: 10px; align-items: center; pointer-events: auto; }
+  #pill button { pointer-events: auto; }
+  button { border: 0; border-radius: 8px; padding: 5px 11px; font: inherit; color: #fff; background: rgba(255,255,255,.14); cursor: default; }
+  button:hover { background: rgba(255,255,255,.24); }
+  button.primary { background: #2F6BFF; } button.primary:hover { background: #4a7fff; }
+  /* result mode: the window is shrunk to the region plus the toolbar */
+  #result { position: fixed; display: none; overflow: hidden; cursor: default; }
+  #result img { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #org { visibility: hidden; }
+  #result.peek #org { visibility: visible; } #result.peek #res { visibility: hidden; }
+  #bar { position: fixed; left: 0; right: 0; height: 36px; display: none; align-items: center; gap: 6px; padding: 0 6px 0 10px;
+    background: rgba(20, 24, 36, .9); color: rgba(255,255,255,.86); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+  #bar .logo { width: 16px; height: 16px; border-radius: 4px; background: #2F6BFF; position: relative; flex: none; }
+  #bar .logo::before { content: ""; position: absolute; left: 3.5px; top: 3.5px; width: 7px; height: 2px; border-radius: 1px; background: #fff; box-shadow: 0 0 0 0 #fff; }
+  #bar .logo::after { content: ""; position: absolute; left: 6px; top: 3.5px; width: 2px; height: 8px; border-radius: 1px; background: #fff; }
+  #status { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  #bar button { padding: 4px 10px; font-size: 12px; }
+  #x { width: 26px; padding: 4px 0; font-size: 15px; line-height: 1; }
+</style></head>
+<body>
+<div id="stage"><img id="shot" draggable="false"><div id="dim"></div><div id="sel"><div id="scan"></div></div>
+  <div id="pill"><span id="hint"></span></div></div>
+<div id="result"><img id="org" draggable="false"><img id="res" draggable="false"></div>
+<div id="bar" data-tauri-drag-region><div class="logo"></div><span id="status" data-tauri-drag-region></span>
+  <button id="copy"></button><button id="x" title="Esc">×</button></div>
+<script src="i18n.js"></script>
+<script>
+const index = +new URLSearchParams(location.search).get("i") || 0;
+const $ = id => document.getElementById(id);
+let state = "idle", start = null, rect = null, result = null, scale = 1;
+(async () => {
+  setLocale(await invoke("get_locale"));
+  $("hint").textContent = t("hint_select"); $("copy").textContent = t("copy"); $("x").title = t("close") + " (Esc)";
+  const img = $("shot");
+  img.onload = () => { scale = img.naturalWidth / window.innerWidth; invoke("log", { msg: `overlay ${index} inner=${innerWidth}x${innerHeight} img=${img.naturalWidth}x${img.naturalHeight} dpr=${devicePixelRatio}` }); invoke("overlay_ready"); };
+  img.src = ASSET + "shot/" + index + "?" + Date.now();
+})();
+
+function drawSel() {
+  const s = $("sel"); s.style.display = "block"; $("dim").style.display = "none";
+  Object.assign(s.style, { left: rect.x + "px", top: rect.y + "px", width: rect.w + "px", height: rect.h + "px" });
+}
+$("stage").addEventListener("mousedown", e => {
+  if (e.button === 2) { invoke("close_all"); return; }
+  if (state !== "idle" || e.button !== 0) return;
+  state = "drag"; start = { x: e.clientX, y: e.clientY }; rect = { x: start.x, y: start.y, w: 0, h: 0 };
+  invoke("focus_display", { index });
+});
+window.addEventListener("mousemove", e => {
+  if (state !== "drag") return;
+  const x = Math.min(start.x, e.clientX), y = Math.min(start.y, e.clientY);
+  rect = { x, y, w: Math.abs(e.clientX - start.x), h: Math.abs(e.clientY - start.y) };
+  drawSel(); $("hint").textContent = t("hint_size", { w: Math.round(rect.w * scale), h: Math.round(rect.h * scale) });
+});
+window.addEventListener("mouseup", e => {
+  if (state !== "drag") return;
+  if (rect.w < 8 || rect.h < 8) { state = "idle"; $("sel").style.display = "none"; $("dim").style.display = "block"; $("hint").textContent = t("hint_select"); return; }
+  run();
+});
+window.addEventListener("contextmenu", e => { e.preventDefault(); if (state !== "result") invoke("close_all"); });
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape") { if (state === "work") invoke("cancel_job"); invoke("close_all"); }
+  if (state === "result" && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") copy();
+});
+
+async function run() {
+  state = "work"; $("sel").classList.add("work"); $("scan").style.display = "block"; $("hint").textContent = t("translating");
+  try {
+    result = await invoke("translate", { index, x: rect.x, y: rect.y, w: rect.w, h: rect.h, scale });
+    await showResult();
+  } catch (err) { if (err !== "cancelled") showError(String(err)); }
+}
+
+function errText(e) {
+  if (e === "no_text") return t("err_no_text");
+  if (e === "llm_config") return t("err_llm_config");
+  if (e.includes("auth")) return t("err_auth");
+  if (e.includes("rate")) return t("err_rate");
+  if (/http 5\d\d|server/.test(e)) return t("err_server");
+  if (e.startsWith("network")) return t("err_network");
+  return t("err_generic", { e });
+}
+function showError(e) {
+  state = "error"; $("scan").style.display = "none"; $("sel").classList.remove("work");
+  const p = $("pill"); p.innerHTML = "";
+  const s = document.createElement("span"); s.textContent = errText(e); p.appendChild(s);
+  if (e === "llm_config") { const b = document.createElement("button"); b.className = "primary"; b.textContent = t("open_settings"); b.onclick = () => invoke("show_settings"); p.appendChild(b); }
+  const c = document.createElement("button"); c.textContent = t("close"); c.onclick = () => invoke("close_all"); p.appendChild(c);
+}
+
+async function showResult() {
+  const res = $("res"), org = $("org");
+  await new Promise(r => { res.onload = r; res.onerror = r; res.src = ASSET + result.url; });
+  await new Promise(r => { org.onload = r; org.onerror = r; org.src = ASSET + result.orig; });
+  const BAR = 36, minW = 240;
+  const below = rect.y + rect.h + BAR <= window.innerHeight;
+  const W = Math.max(rect.w, minW);
+  const fx = Math.min(rect.x, window.innerWidth - W), fy = below ? rect.y : rect.y - BAR;
+  $("stage").style.display = "none";
+  await invoke("set_frame", { x: fx, y: fy, w: W, h: rect.h + BAR });
+  Object.assign($("result").style, { display: "block", left: (rect.x - fx) + "px", top: (below ? 0 : BAR) + "px", width: rect.w + "px", height: rect.h + "px" });
+  Object.assign($("bar").style, { display: "flex", top: (below ? rect.h : 0) + "px" });
+  $("status").textContent = t("hold", { s: (result.total_ms / 1000).toFixed(1) });
+  state = "result";
+}
+const peek = on => $("result").classList.toggle("peek", on);
+$("result").addEventListener("mousedown", e => { if (e.button === 0) peek(true); });
+window.addEventListener("mouseup", () => peek(false));
+$("result").addEventListener("mouseleave", () => peek(false));
+function copy() {
+  if (!result) return;
+  invoke("copy_text", { text: result.items.map(i => i[1]).join("\n") }).then(() => { $("copy").textContent = t("copied"); setTimeout(() => $("copy").textContent = t("copy"), 1400); });
+}
+$("copy").onclick = copy;
+$("x").onclick = () => invoke("close_all");
+</script>
+</body></html>

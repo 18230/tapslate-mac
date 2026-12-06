@@ -1,0 +1,307 @@
+//! Tapslate Desktop: tray app, global shortcut, frozen-screen region selection, in-place translation.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod i18n;
+mod settings;
+
+use serde::Serialize;
+use settings::Settings;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tapslate_core::image::{self, RgbaImage};
+use tapslate_core::img::Rect;
+use tapslate_core::ocr::{Models, Ocr};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+struct Shot { img: RgbaImage, png: Vec<u8> }
+
+struct AppState {
+    settings: Mutex<Settings>,
+    settings_path: PathBuf,
+    ocr: Arc<Ocr>,
+    shots: Mutex<Vec<Shot>>,
+    results: Mutex<HashMap<String, Vec<u8>>>,
+    cancel: Mutex<Arc<AtomicBool>>,
+    job: AtomicU64,
+    open: AtomicBool,
+}
+
+#[derive(Serialize)]
+struct TrResult { url: String, orig: String, items: Vec<(String, String)>, ocr_ms: u128, llm_ms: u128, total_ms: u128, vision: bool }
+
+fn png_fast(img: &RgbaImage) -> Vec<u8> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut out = Vec::with_capacity((img.width() * img.height()) as usize);
+    let _ = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8);
+    out
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" { fn CGPreflightScreenCaptureAccess() -> bool; fn CGRequestScreenCaptureAccess() -> bool; }
+    pub fn has_capture_access() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
+    pub fn request_capture_access() -> bool { unsafe { CGRequestScreenCaptureAccess() } }
+    /// Raises a window above the menu bar and the Dock (screen-saver level), on every Space.
+    pub fn raise(w: &tauri::WebviewWindow) {
+        use objc2::runtime::AnyObject;
+        if let Ok(ns) = w.ns_window() {
+            let ns = ns as *mut AnyObject;
+            unsafe {
+                let _: () = objc2::msg_send![ns, setLevel: 1000isize];
+                // canJoinAllSpaces | stationary | fullScreenAuxiliary
+                let _: () = objc2::msg_send![ns, setCollectionBehavior: (1usize << 0) | (1usize << 4) | (1usize << 8)];
+            }
+        }
+    }
+}
+
+fn close_overlays(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    st.cancel.lock().unwrap().store(true, Ordering::Relaxed);
+    for (label, w) in app.webview_windows() { if label.starts_with("overlay") { let _ = w.destroy(); } }
+    st.shots.lock().unwrap().clear();
+    st.results.lock().unwrap().clear();
+    st.open.store(false, Ordering::Relaxed);
+}
+
+/// Freezes every display: captures it at native resolution and covers it with a selection overlay.
+fn start_capture(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.open.swap(true, Ordering::Relaxed) { close_overlays(app); return; }
+    #[cfg(target_os = "macos")]
+    if !mac::has_capture_access() {
+        mac::request_capture_access();
+        st.open.store(false, Ordering::Relaxed);
+        open_settings(app, true);
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let monitors = xcap::Monitor::all().unwrap_or_default();
+        let mut caps = vec![];
+        for m in &monitors {
+            if let Ok(img) = m.capture_image() {
+                let x = m.x().unwrap_or(0); let y = m.y().unwrap_or(0);
+                let img = RgbaImage::from_raw(img.width(), img.height(), img.into_raw()).unwrap();
+                caps.push((x, y, img));
+            }
+        }
+        if caps.is_empty() { app.state::<AppState>().open.store(false, Ordering::Relaxed); return; }
+        let shots: Vec<Shot> = std::thread::scope(|s| {
+            let hs: Vec<_> = caps.iter().map(|(_, _, img)| s.spawn(move || png_fast(img))).collect();
+            hs.into_iter().zip(caps.iter()).map(|(h, c)| Shot { img: c.2.clone(), png: h.join().unwrap() }).collect()
+        });
+        let origins: Vec<(i32, i32, u32, u32)> = caps.iter().map(|c| (c.0, c.1, c.2.width(), c.2.height())).collect();
+        *app.state::<AppState>().shots.lock().unwrap() = shots;
+        let a2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let tmons = a2.available_monitors().unwrap_or_default();
+            for (i, (x, y, pw, ph)) in origins.iter().enumerate() {
+                // Match the captured display to a window-system monitor (xcap reports points on macOS, pixels on Windows).
+                let m = tmons.iter().min_by_key(|m| {
+                    let s = m.scale_factor(); let p = m.position();
+                    let lx = (p.x as f64 / s) as i32; let ly = (p.y as f64 / s) as i32;
+                    ((lx - x).abs() + (ly - y).abs()).min((p.x - x).abs() + (p.y - y).abs()) + (m.size().width as i32 - *pw as i32).abs()
+                });
+                if let Some(m) = m { eprintln!("[cap] xcap {i}: origin=({x},{y}) px={pw}x{ph}; tauri: pos={:?} size={:?} scale={}", m.position(), m.size(), m.scale_factor()); }
+                let (pos, size) = match m { Some(m) => (*m.position(), *m.size()), None => (PhysicalPosition::new(*x, *y), PhysicalSize::new(*pw, *ph)) };
+                let b = WebviewWindowBuilder::new(&a2, format!("overlay{i}"), WebviewUrl::App(format!("overlay.html?i={i}").into()))
+                    .decorations(false).transparent(true).resizable(false).always_on_top(true).skip_taskbar(true).shadow(false)
+                    .visible(false).focused(true).title("Tapslate");
+                if let Ok(w) = b.build() {
+                    // Size first: macOS keeps a window's bottom edge when it is resized.
+                    let _ = w.set_size(size); let _ = w.set_position(pos);
+                    eprintln!("[cap] window {i}: outer={:?} inner={:?}", w.outer_position(), w.inner_size());
+                    #[cfg(target_os = "macos")] mac::raise(&w);
+                }
+            }
+        });
+    });
+}
+
+fn open_settings(app: &AppHandle, perm: bool) {
+    if let Some(w) = app.get_webview_window("settings") { let _ = w.show(); let _ = w.set_focus(); return; }
+    let url = if perm { "settings.html?perm=1" } else { "settings.html" };
+    let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
+    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+        .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
+        .inner_size(520.0, 600.0).resizable(false).center().focused(true).build()
+        .map(|w| { let _ = w.set_focus(); });
+}
+
+// ---------------- commands ----------------
+
+#[tauri::command]
+fn overlay_ready(window: tauri::WebviewWindow) {
+    let _ = window.show(); let _ = window.set_focus();
+    #[cfg(target_os = "macos")] mac::raise(&window);
+}
+
+/// Shrinks the overlay to the result frame: (x, y, w, h) in CSS px relative to the overlay's current origin.
+#[tauri::command]
+fn set_frame(window: tauri::WebviewWindow, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+    let s = window.scale_factor().map_err(|e| e.to_string())?;
+    let p = window.outer_position().map_err(|e| e.to_string())?;
+    let _ = window.set_size(PhysicalSize::new((w * s).round() as u32, (h * s).round() as u32));
+    window.set_position(PhysicalPosition::new(p.x + (x * s).round() as i32, p.y + (y * s).round() as i32)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn log(msg: String) { eprintln!("[ui] {msg}"); }
+
+#[tauri::command]
+fn close_all(app: AppHandle) { close_overlays(&app); }
+
+#[tauri::command]
+fn cancel_job(app: AppHandle) { app.state::<AppState>().cancel.lock().unwrap().store(true, Ordering::Relaxed); }
+
+/// Closes the overlays on every display except the one the user is selecting on.
+#[tauri::command]
+fn focus_display(app: AppHandle, index: usize) {
+    for (label, w) in app.webview_windows() { if label.starts_with("overlay") && label != format!("overlay{index}") { let _ = w.destroy(); } }
+}
+
+#[tauri::command]
+async fn translate(app: AppHandle, index: usize, x: f64, y: f64, w: f64, h: f64, scale: f64) -> Result<TrResult, String> {
+    let st = app.state::<AppState>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    *st.cancel.lock().unwrap() = cancel.clone();
+    let job = st.job.fetch_add(1, Ordering::Relaxed) + 1;
+    let crop = {
+        let shots = st.shots.lock().unwrap();
+        let s = shots.get(index).ok_or("no_capture")?;
+        let r = Rect::new((x * scale).round() as i32, (y * scale).round() as i32, ((x + w) * scale).round() as i32, ((y + h) * scale).round() as i32);
+        tapslate_core::img::crop(&s.img, r)
+    };
+    let (cfg, target) = { let s = st.settings.lock().unwrap(); (s.llm(), s.target_lang.clone()) };
+    if !cfg.is_complete() { return Err("llm_config".into()); }
+    let orig_png = png_fast(&crop);
+    let ocr = st.ocr.clone();
+    let t0 = std::time::Instant::now();
+    let res = tauri::async_runtime::spawn_blocking(move || tapslate_core::pipeline::translate(&ocr, &crop, &target, &cfg, &*cancel)).await.map_err(|e| e.to_string())?;
+    match res {
+        Ok(out) => {
+            let png = png_fast(&out.image);
+            st.results.lock().unwrap().insert(format!("result/{job}"), png);
+            st.results.lock().unwrap().insert(format!("orig/{job}"), orig_png);
+            Ok(TrResult { url: format!("result/{job}"), orig: format!("orig/{job}"), items: out.items, ocr_ms: out.ocr_ms, llm_ms: out.llm_ms, total_ms: t0.elapsed().as_millis(), vision: out.vision })
+        }
+        Err(e) => Err(if e.downcast_ref::<tapslate_core::ocr::Cancelled>().is_some() { "cancelled".into() }
+            else if e.downcast_ref::<tapslate_core::pipeline::NoText>().is_some() { "no_text".into() }
+            else if let Some(l) = e.downcast_ref::<tapslate_core::llm::LlmError>() { if l.msg == "llm_config" { "llm_config".into() } else { l.msg.clone() } }
+            else { e.to_string() }),
+    }
+}
+
+#[tauri::command]
+fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> serde_json::Value {
+    let s = app.state::<AppState>().settings.lock().unwrap().clone();
+    let langs: Vec<_> = tapslate_core::langs::LANGS.iter().map(|l| serde_json::json!({"code": l.0, "name": l.1})).collect();
+    serde_json::json!({ "settings": s, "langs": langs, "locale": i18n::resolve(&s.ui_lang), "locales": i18n::LOCALES })
+}
+
+#[tauri::command]
+fn get_locale(app: AppHandle) -> String { i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang) }
+
+#[tauri::command]
+fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let old = st.settings.lock().unwrap().clone();
+    if settings.shortcut != old.shortcut {
+        let gs = app.global_shortcut();
+        let _ = gs.unregister(old.shortcut.as_str());
+        if let Err(e) = gs.register(settings.shortcut.as_str()) {
+            let _ = gs.register(old.shortcut.as_str());
+            return Err(format!("shortcut: {e}"));
+        }
+    }
+    settings.save(&st.settings_path).map_err(|e| e.to_string())?;
+    let relabel = settings.ui_lang != old.ui_lang;
+    *st.settings.lock().unwrap() = settings;
+    if relabel { let _ = build_tray_menu(&app); }
+    Ok(())
+}
+
+#[tauri::command]
+fn show_settings(app: AppHandle) { close_overlays(&app); open_settings(&app, false); }
+
+#[tauri::command]
+fn open_capture_settings() {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<()> {
+    let st = app.state::<AppState>();
+    let (loc, sc) = { let s = st.settings.lock().unwrap(); (i18n::resolve(&s.ui_lang), s.shortcut.clone()) };
+    let tr = MenuItem::with_id(app, "translate", i18n::t(&loc, "translate"), true, Some(sc.as_str()))?;
+    let set = MenuItem::with_id(app, "settings", i18n::t(&loc, "settings"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", i18n::t(&loc, "quit"), true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&tr, &PredefinedMenuItem::separator(app)?, &set, &PredefinedMenuItem::separator(app)?, &quit])?;
+    if let Some(t) = app.tray_by_id("main") { t.set_menu(Some(menu))?; }
+    Ok(())
+}
+
+fn models_dir(app: &AppHandle) -> PathBuf {
+    let res = app.path().resource_dir().ok().map(|d| d.join("models/ocr"));
+    match res { Some(d) if d.join("det.onnx").exists() => d, _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/ocr") }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _sc, ev| {
+            if ev.state == ShortcutState::Pressed { start_capture(app); }
+        }).build())
+        .register_uri_scheme_protocol("tapslate", |ctx, req| {
+            let app = ctx.app_handle();
+            let path = req.uri().path().trim_start_matches('/').to_string();
+            let st = app.state::<AppState>();
+            let body = if let Some(i) = path.strip_prefix("shot/") { i.parse::<usize>().ok().and_then(|i| st.shots.lock().unwrap().get(i).map(|s| s.png.clone())) }
+                else { st.results.lock().unwrap().get(&path).cloned() };
+            match body {
+                Some(b) => tauri::http::Response::builder().header("Content-Type", "image/png").header("Access-Control-Allow-Origin", "*").body(b).unwrap(),
+                None => tauri::http::Response::builder().status(404).body(vec![]).unwrap(),
+            }
+        })
+        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings])
+        .setup(|app| {
+            #[cfg(target_os = "macos")] app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            let settings = Settings::load(&settings_path);
+            let ocr = Arc::new(Ocr::new(Models::small(&models_dir(app.handle()))));
+            let shortcut = settings.shortcut.clone();
+            app.manage(AppState { settings: Mutex::new(settings), settings_path, ocr: ocr.clone(), shots: Mutex::new(vec![]), results: Mutex::new(HashMap::new()),
+                cancel: Mutex::new(Arc::new(AtomicBool::new(false))), job: AtomicU64::new(0), open: AtomicBool::new(false) });
+            // Models and fonts load in the background so the first translation does not pay for them.
+            std::thread::spawn(move || { let _ = ocr.warm(); tapslate_core::text::warm(); });
+            TrayIconBuilder::with_id("main")
+                .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray@2x.png"))?)
+                .icon_as_template(true).tooltip("Tapslate").show_menu_on_left_click(true)
+                .on_menu_event(|app, ev| match ev.id().as_ref() {
+                    "translate" => start_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
+                })
+                .build(app)?;
+            build_tray_menu(app.handle())?;
+            if let Err(e) = app.global_shortcut().register(shortcut.as_str()) { eprintln!("shortcut {shortcut}: {e}"); }
+            if !app.state::<AppState>().settings.lock().unwrap().llm().is_complete() { open_settings(app.handle(), false); }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("tauri app")
+        .run(|_app, ev| { if let tauri::RunEvent::ExitRequested { api, code, .. } = ev { if code.is_none() { api.prevent_exit(); } } });
+}
