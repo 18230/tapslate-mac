@@ -9,7 +9,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![]; let mut rect = None; let mut lang = "zh-Hans".to_string();
     let mut models = PathBuf::from("models/ocr"); let mut medium: Option<PathBuf> = None;
-    let mut ocr_only = false; let mut bench = 0usize; let mut debug = false;
+    let mut ocr_only = false; let mut bench = 0usize; let mut debug = false; let mut hold = 0u64;
     let mut llm_file = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()).join(".screentranslator/llm.properties");
     let mut i = 0;
     while i < args.len() {
@@ -18,7 +18,7 @@ fn main() -> Result<()> {
         match a.as_str() {
             "--rect" => { let v: Vec<i32> = next().split(',').map(|s| s.trim().parse().unwrap_or(0)).collect(); rect = Some(Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3])); }
             "--lang" => lang = next(), "--models" => models = next().into(), "--medium" => medium = Some(next().into()),
-            "--llm" => llm_file = next().into(), "--ocr-only" => ocr_only = true, "--bench" => bench = next().parse()?, "--debug" => debug = true,
+            "--llm" => llm_file = next().into(), "--ocr-only" => ocr_only = true, "--bench" => bench = next().parse()?, "--debug" => debug = true, "--hold" => hold = next().parse()?,
             _ => pos.push(a.clone()),
         }
         i += 1;
@@ -38,6 +38,7 @@ fn main() -> Result<()> {
         times.sort();
         println!("{{\"img\":\"{}\",\"size\":\"{}x{}\",\"ocr_ms_median\":{},\"ocr_ms_min\":{},\"paras\":{},\"vision\":{}}}", pos[0], src.width(), src.height(), times[times.len() / 2], times[0], paras.len(), garbled);
         if debug { eprintln!("{dbg}"); for p in &paras { eprintln!("P {} {}", p.bx().short(), p.text()); } }
+        hold_after(&ocr, hold);
         return Ok(());
     }
     let cfg = LlmConfig::from_properties(&llm_file).context("LLM config file")?;
@@ -50,5 +51,16 @@ fn main() -> Result<()> {
     println!("{{\"img\":\"{}\",\"size\":\"{}x{}\",\"ocr_ms\":{},\"llm_ms\":{},\"render_ms\":{},\"total_ms\":{},\"paras\":{},\"vision\":{}}}",
         pos[0], src.width(), src.height(), out.ocr_ms, out.llm_ms, out.render_ms, total, out.items.len(), out.vision);
     if debug { eprintln!("{}", out.debug); }
+    drop(out);
+    hold_after(&ocr, hold);
     Ok(())
+}
+
+/// Memory checks: drop every OCR session (as the app does after an idle minute) and wait so an outside
+/// tool (footprint / Task Manager) can read the process.
+fn hold_after(ocr: &Ocr, secs: u64) {
+    if secs == 0 { return; }
+    ocr.unload();
+    eprintln!("unloaded; holding {secs} s");
+    std::thread::sleep(std::time::Duration::from_secs(secs));
 }

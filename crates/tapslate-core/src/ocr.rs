@@ -7,8 +7,9 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Line { pub text: String, pub bx: Rect, pub score: f32, pub script: String }
@@ -26,7 +27,29 @@ impl Models {
     pub fn medium(dir: &Path, medium: &Path) -> Self { Models { dir: dir.into(), det: medium.join("det.onnx"), main: medium.join("rec_main.onnx") } }
 }
 
-type Sess = Arc<Mutex<Session>>;
+/// One ONNX Runtime session shared by every thread. ORT's `Run` is thread-safe; the Rust wrapper only takes
+/// `&mut self` to tie output lifetimes to the session, so concurrent runs go through an `UnsafeCell`.
+/// Sharing one session (instead of a pool of copies) keeps a single set of weights in memory.
+pub struct Shared(std::cell::UnsafeCell<Session>);
+unsafe impl Sync for Shared {}
+unsafe impl Send for Shared {}
+impl Shared {
+    #[allow(clippy::mut_from_ref)]
+    fn get(&self) -> &mut Session { unsafe { &mut *self.0.get() } }
+}
+type Sess = Arc<Shared>;
+
+/// Session options for low memory: no CPU arena (activations go back to the allocator, and so to the OS,
+/// after every run) and no memory-pattern pre-planning (it keeps per-shape buffers alive).
+fn build_session(path: &Path, threads: usize) -> Result<Session> {
+    use ort::execution_providers::CPUExecutionProvider;
+    Ok(Session::builder()?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_execution_providers([CPUExecutionProvider::default().with_arena_allocator(false).build()])?
+        .with_memory_pattern(false)?
+        .with_intra_threads(threads)?.with_inter_threads(1)?
+        .commit_from_file(path)?)
+}
 
 fn env_num(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
 /// Parallel sessions for the main recogniser, threads per session, lines per batch (tunable for benchmarks).
@@ -40,6 +63,9 @@ fn batch_n() -> usize { env_num("TAPSLATE_BATCH", 4) }
 pub struct Ocr {
     models: Models,
     sessions: Mutex<HashMap<String, Sess>>,
+    /// Recognitions in flight, and when the last one ended: sessions are dropped after an idle spell.
+    busy: AtomicUsize,
+    last_used: Mutex<Instant>,
     dicts: Mutex<HashMap<String, Arc<Vec<String>>>>,
     last_script: Mutex<Option<String>>,
     pub det_limit: u32,
@@ -58,34 +84,34 @@ pub fn check(c: &dyn Cancel) -> Result<()> { if c.cancelled() { Err(Cancelled.in
 
 impl Ocr {
     pub fn new(models: Models) -> Self {
-        Ocr { models, sessions: Mutex::new(HashMap::new()), dicts: Mutex::new(HashMap::new()), last_script: Mutex::new(None), det_limit: 1600, last_timing: Mutex::new(String::new()) }
+        Ocr { models, sessions: Mutex::new(HashMap::new()), busy: AtomicUsize::new(0), last_used: Mutex::new(Instant::now()), dicts: Mutex::new(HashMap::new()), last_script: Mutex::new(None), det_limit: std::env::var("TAPSLATE_DET_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1600), last_timing: Mutex::new(String::new()) }
     }
 
     fn path(&self, name: &str) -> PathBuf {
         match name { "det" => self.models.det.clone(), "rec_main" => self.models.main.clone(), n => self.models.dir.join(format!("{n}.onnx")) }
     }
 
-    /// Session `k` of model `name` (the main recogniser keeps a small pool so batches run side by side).
-    fn session_k(&self, name: &str, k: usize) -> Result<Sess> {
-        let key = if k == 0 { name.to_string() } else { format!("{name}#{k}") };
-        if let Some(s) = self.sessions.lock().unwrap().get(&key) { return Ok(s.clone()); }
-        let threads = if name == "det" { det_threads() } else { rec_threads() };
-        let s = Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(threads)?
-            .commit_from_file(self.path(name)).map_err(|e| anyhow!("load {name}: {e}"))?;
-        let s = Arc::new(Mutex::new(s));
-        self.sessions.lock().unwrap().insert(key, s.clone());
-        Ok(s)
-    }
-
+    /// The shared session of model `name`, loaded on first use.
     fn session(&self, name: &str) -> Result<Sess> {
         if let Some(s) = self.sessions.lock().unwrap().get(name) { return Ok(s.clone()); }
         let threads = if name == "det" { det_threads() } else { rec_threads() };
-        let s = Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(threads)?
-            .commit_from_file(self.path(name)).map_err(|e| anyhow!("load {name}: {e}"))?;
-        let s = Arc::new(Mutex::new(s));
-        self.sessions.lock().unwrap().insert(name.into(), s.clone());
-        Ok(s)
+        let s = build_session(&self.path(name), threads).map_err(|e| anyhow!("load {name}: {e}"))?;
+        let s = Arc::new(Shared(std::cell::UnsafeCell::new(s)));
+        // Two threads may race to load the same model: keep whichever landed first.
+        Ok(self.sessions.lock().unwrap().entry(name.into()).or_insert(s).clone())
     }
+
+    /// Drops every loaded model when nothing has run for `idle`; returns true when something was freed.
+    /// Reloading det + rec_main costs ~0.2 s on an M4, so it is done again lazily on the next scan.
+    pub fn unload_if_idle(&self, idle: Duration) -> bool {
+        if self.busy.load(Ordering::SeqCst) > 0 || self.last_used.lock().unwrap().elapsed() < idle { return false; }
+        self.unload()
+    }
+    pub fn unload(&self) -> bool {
+        let mut m = self.sessions.lock().unwrap();
+        let had = !m.is_empty(); m.clear(); self.dicts.lock().unwrap().clear(); had
+    }
+    pub fn loaded(&self) -> usize { self.sessions.lock().unwrap().len() }
 
     fn dict(&self, name: &str) -> Result<Arc<Vec<String>>> {
         if let Some(d) = self.dicts.lock().unwrap().get(name) { return Ok(d.clone()); }
@@ -99,15 +125,25 @@ impl Ocr {
         Ok(v)
     }
 
-    /// Loads every model ahead of the first scan.
+    /// Loads the detector and the main recogniser ahead of a scan (script models load only when a page needs them).
     pub fn warm(&self) -> Result<()> {
-        self.session("det")?; self.dict("rec_main")?;
-        std::thread::scope(|s| { for k in 0..pool_n() { s.spawn(move || { let _ = self.session_k("rec_main", k); }); } });
-        std::thread::scope(|s| { for sc in SCRIPTS { s.spawn(move || { let n = format!("rec_{sc}"); let _ = self.session(&n); let _ = self.dict(&n); }); } });
-        Ok(())
+        *self.last_used.lock().unwrap() = Instant::now();
+        std::thread::scope(|s| {
+            let a = s.spawn(|| self.session("det").map(|_| ()));
+            let b = s.spawn(|| { self.dict("rec_main")?; self.session("rec_main").map(|_| ()) });
+            a.join().unwrap_or(Ok(()))?; b.join().unwrap_or(Ok(()))
+        })
     }
 
     pub fn recognize(&self, img: &RgbaImage, cancel: &dyn Cancel) -> Result<Vec<Line>> {
+        struct Busy<'a>(&'a Ocr);
+        impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.last_used.lock().unwrap() = Instant::now(); self.0.busy.fetch_sub(1, Ordering::SeqCst); } }
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = Busy(self);
+        self.recognize_inner(img, cancel)
+    }
+
+    fn recognize_inner(&self, img: &RgbaImage, cancel: &dyn Cancel) -> Result<Vec<Line>> {
         let t0 = Instant::now();
         let boxes = self.detect(img)?;
         check(cancel)?;
@@ -214,7 +250,7 @@ impl Ocr {
             arr[2 * plane + i] = ((r as f32 / 255.0) - 0.406) / 0.225;
         }
         let prob: Vec<f32> = {
-            let sess = self.session("det")?; let mut sess = sess.lock().unwrap();
+            let sess = self.session("det")?; let sess = sess.get();
             let x = Tensor::from_array(([1usize, 3, h as usize, w as usize], arr))?;
             let out = sess.run(ort::inputs!["x" => x])?;
             let (_, d) = out[0].try_extract_tensor::<f32>()?; d.to_vec()
@@ -259,8 +295,9 @@ impl Ocr {
         }).collect();
         let mut order: Vec<usize> = (0..crops.len()).collect(); order.sort_by_key(|&i| crops[i].width());
         let batches: Vec<Vec<usize>> = order.chunks(batch_n()).map(|c| c.to_vec()).collect();
-        let pool = if model == "main" { pool_n().min(batches.len()).max(1) } else { 1 };
-        let sessions: Vec<Sess> = if model == "main" { (0..pool).map(|k| self.session_k(&name, k)).collect::<Result<_>>()? } else { vec![sess] };
+        let pool = pool_n().min(batches.len()).max(1);
+        // Worker threads share the one session (concurrent Run calls), so weights are held once.
+        let sessions: Vec<Sess> = vec![sess; pool];
         let results: Vec<Result<Vec<(usize, (String, f32))>>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..sessions.len()).map(|k| { let (crops, batches, chars, sess) = (&crops, &batches, &chars, sessions[k].clone()); let n = sessions.len(); sc.spawn(move || -> Result<Vec<(usize, (String, f32))>> {
                 let mut out = vec![];
@@ -291,7 +328,7 @@ fn run_batch(sess: &Sess, crops: &[RgbaImage], idx: &[usize], chars: &[String]) 
         } }
     }
     let x = Tensor::from_array(([idx.len(), 3, 48, mw], arr))?;
-    let mut s = sess.lock().unwrap();
+    let s = sess.get();
     let t = Instant::now();
     let out = s.run(ort::inputs!["x" => x])?;
     RUN_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);

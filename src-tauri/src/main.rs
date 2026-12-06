@@ -66,8 +66,9 @@ fn close_overlays(app: &AppHandle) {
     let st = app.state::<AppState>();
     st.cancel.lock().unwrap().store(true, Ordering::Relaxed);
     for (label, w) in app.webview_windows() { if label.starts_with("overlay") { let _ = w.destroy(); } }
-    st.shots.lock().unwrap().clear();
-    st.results.lock().unwrap().clear();
+    // Give the frozen screenshots and result images back right away (they are tens of MB on a 4K display).
+    *st.shots.lock().unwrap() = Vec::new();
+    *st.results.lock().unwrap() = HashMap::new();
     st.open.store(false, Ordering::Relaxed);
 }
 
@@ -82,6 +83,8 @@ fn start_capture(app: &AppHandle) {
         open_settings(app, true);
         return;
     }
+    // Load the OCR models while the user drags a region (they are dropped again after an idle minute).
+    { let ocr = st.ocr.clone(); std::thread::spawn(move || { let _ = ocr.warm(); }); }
     let app = app.clone();
     std::thread::spawn(move || {
         let monitors = xcap::Monitor::all().unwrap_or_default();
@@ -94,11 +97,13 @@ fn start_capture(app: &AppHandle) {
             }
         }
         if caps.is_empty() { app.state::<AppState>().open.store(false, Ordering::Relaxed); return; }
-        let shots: Vec<Shot> = std::thread::scope(|s| {
+        let pngs: Vec<Vec<u8>> = std::thread::scope(|s| {
             let hs: Vec<_> = caps.iter().map(|(_, _, img)| s.spawn(move || png_fast(img))).collect();
-            hs.into_iter().zip(caps.iter()).map(|(h, c)| Shot { img: c.2.clone(), png: h.join().unwrap() }).collect()
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let origins: Vec<(i32, i32, u32, u32)> = caps.iter().map(|c| (c.0, c.1, c.2.width(), c.2.height())).collect();
+        // Move the captures into the shots (no second copy of every display).
+        let shots: Vec<Shot> = caps.into_iter().zip(pngs).map(|(c, png)| Shot { img: c.2, png }).collect();
         *app.state::<AppState>().shots.lock().unwrap() = shots;
         let a2 = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -287,8 +292,15 @@ fn main() {
             let shortcut = settings.shortcut.clone();
             app.manage(AppState { settings: Mutex::new(settings), settings_path, ocr: ocr.clone(), shots: Mutex::new(vec![]), results: Mutex::new(HashMap::new()),
                 cancel: Mutex::new(Arc::new(AtomicBool::new(false))), job: AtomicU64::new(0), open: AtomicBool::new(false) });
-            // Models and fonts load in the background so the first translation does not pay for them.
-            std::thread::spawn(move || { let _ = ocr.warm(); tapslate_core::text::warm(); });
+            // Fonts load in the background; OCR models load on the shortcut and are dropped after 60 s idle,
+            // so the tray app holds only a few MB between translations.
+            std::thread::spawn(move || {
+                tapslate_core::text::warm();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if ocr.unload_if_idle(std::time::Duration::from_secs(60)) { eprintln!("[mem] OCR models unloaded after idle"); }
+                }
+            });
             TrayIconBuilder::with_id("main")
                 // macOS: monochrome template glyph for the menu bar; Windows/Linux: the colour app icon (a black glyph vanishes on a dark taskbar).
                 .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") { include_bytes!("../icons/tray@2x.png") as &[u8] } else { include_bytes!("../icons/64x64.png") as &[u8] })?)
