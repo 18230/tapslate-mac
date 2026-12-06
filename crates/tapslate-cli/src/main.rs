@@ -10,7 +10,7 @@ fn main() -> Result<()> {
     let mut pos = vec![]; let mut rect = None; let mut lang = "zh-Hans".to_string();
     let mut models = PathBuf::from("models/ocr"); let mut medium: Option<PathBuf> = None;
     let mut ocr_only = false; let mut bench = 0usize; let mut debug = false;
-    let mut llm_file = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".screentranslator/llm.properties");
+    let mut llm_file = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()).join(".screentranslator/llm.properties");
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];

@@ -290,8 +290,9 @@ fn main() {
             // Models and fonts load in the background so the first translation does not pay for them.
             std::thread::spawn(move || { let _ = ocr.warm(); tapslate_core::text::warm(); });
             TrayIconBuilder::with_id("main")
-                .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray@2x.png"))?)
-                .icon_as_template(true).tooltip("Tapslate").show_menu_on_left_click(true)
+                // macOS: monochrome template glyph for the menu bar; Windows/Linux: the colour app icon (a black glyph vanishes on a dark taskbar).
+                .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") { include_bytes!("../icons/tray@2x.png") as &[u8] } else { include_bytes!("../icons/64x64.png") as &[u8] })?)
+                .icon_as_template(cfg!(target_os = "macos")).tooltip("Tapslate").show_menu_on_left_click(true)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "translate" => start_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
                 })
