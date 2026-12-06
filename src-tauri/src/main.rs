@@ -13,7 +13,7 @@ use tapslate_core::image::{self, RgbaImage};
 use tapslate_core::img::Rect;
 use tapslate_core::ocr::{Models, Ocr};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -267,7 +267,12 @@ fn models_dir(app: &AppHandle) -> PathBuf {
 }
 
 fn main() {
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+    // Windows / Linux: launching Tapslate again (Start menu, desktop shortcut) focuses the running copy's Settings.
+    #[cfg(not(target_os = "macos"))]
+    { builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_settings(app, false))); }
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _sc, ev| {
             if ev.state == ShortcutState::Pressed { start_capture(app); }
@@ -285,7 +290,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings])
         .setup(|app| {
-            #[cfg(target_os = "macos")] app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            // macOS keeps the regular Dock icon: clicking it (or opening the app again) shows Settings (RunEvent::Reopen).
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings = Settings::load(&settings_path);
             let ocr = Arc::new(Ocr::new(Models::small(&models_dir(app.handle()))));
@@ -304,17 +309,29 @@ fn main() {
             TrayIconBuilder::with_id("main")
                 // macOS: monochrome template glyph for the menu bar; Windows/Linux: the colour app icon (a black glyph vanishes on a dark taskbar).
                 .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") { include_bytes!("../icons/tray@2x.png") as &[u8] } else { include_bytes!("../icons/64x64.png") as &[u8] })?)
-                .icon_as_template(cfg!(target_os = "macos")).tooltip("Tapslate").show_menu_on_left_click(true)
+                .icon_as_template(cfg!(target_os = "macos")).tooltip("Tapslate").show_menu_on_left_click(cfg!(target_os = "macos"))
+                // Windows / Linux: left click opens Settings, the menu stays on right click. macOS: menu-bar convention (menu on click).
+                .on_tray_icon_event(|tray, ev| {
+                    if cfg!(target_os = "macos") { return; }
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev { open_settings(tray.app_handle(), false); }
+                })
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "translate" => start_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
                 })
                 .build(app)?;
             build_tray_menu(app.handle())?;
             if let Err(e) = app.global_shortcut().register(shortcut.as_str()) { eprintln!("shortcut {shortcut}: {e}"); }
-            if !app.state::<AppState>().settings.lock().unwrap().llm().is_complete() { open_settings(app.handle(), false); }
+            // Launching the app (Dock, Launchpad, Finder, Start menu) always shows Settings; closing it leaves the tray app running.
+            open_settings(app.handle(), false);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("tauri app")
-        .run(|_app, ev| { if let tauri::RunEvent::ExitRequested { api, code, .. } = ev { if code.is_none() { api.prevent_exit(); } } });
+        .run(|_app, ev| match ev {
+            tauri::RunEvent::ExitRequested { api, code, .. } => { if code.is_none() { api.prevent_exit(); } }
+            // Dock icon click / `open -a Tapslate` while running.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => open_settings(_app, false),
+            _ => {}
+        });
 }
