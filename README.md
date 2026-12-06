@@ -1,16 +1,16 @@
-# Tapslate Desktop
+# Tapslate for macOS
 
 Translate anything on your screen, in place. Press a shortcut, drag a rectangle, and Tapslate reads the text in
 that region with on-device OCR, translates it with an LLM that sees the whole region for context, and draws the
 translation right over the original — same position, colours and type size. Hold the mouse to peek at the
 original; press Esc to close.
 
-Desktop companion of [Tapslate for Android](https://github.com/18230/tapslate-android). macOS first, Windows next,
-from one codebase.
+macOS companion of [Tapslate for Android](https://github.com/18230/tapslate-android). The Windows version lives in
+its own repository.
 
 ## Features
 
-- Menu-bar / tray app with a global shortcut (default **⌥Q** / **Alt+Q**)
+- Menu-bar app with a Dock icon (clicking it opens Settings) and a global shortcut (default **⌥Q**)
 - Frozen, dimmed full-screen selection on every display at native (HiDPI) resolution
 - On-device OCR: PaddleOCR PP-OCRv6 small detection + recognition (Chinese, Japanese, English, Latin scripts) plus
   PP-OCRv5 script recognisers for Korean, Cyrillic, Thai, Arabic and Devanagari — nothing but the recognised text
@@ -35,22 +35,25 @@ models/ocr             ONNX models and dictionaries (~73 MB)
 
 ## Build
 
-Requirements: Rust (stable), the Tauri CLI (`cargo install tauri-cli --version "^2"`), and on Windows the
-WebView2 runtime and MSVC build tools. ONNX Runtime binaries are downloaded by `ort` at build time.
+Requirements: macOS 12+, Rust (stable) and the Tauri CLI (`cargo install tauri-cli --version "^2"`). ONNX Runtime
+binaries are downloaded by `ort` at build time.
 
 ```bash
 cargo tauri dev            # run the app
-cargo tauri build          # .app / .dmg on macOS, .msi / .exe on Windows
+cargo tauri build          # Tapslate.app / .dmg
 cargo run --release -p tapslate-cli -- in.png out.png --rect 0,0,800,600 --lang zh-Hans --llm llm.properties
 ```
 
-On macOS, grant **Screen Recording** to Tapslate (System Settings → Privacy & Security) the first time you use it.
+Grant **Screen Recording** to Tapslate (System Settings → Privacy & Security → Screen & System Audio Recording);
+Tapslate asks on first launch and Settings offers Check again / Restart buttons. Ad-hoc signed builds change identity
+on every rebuild and lose the grant, so sign local builds with a stable identity, e.g.
+`APPLE_SIGNING_IDENTITY="Tapslate Local Signing" cargo tauri build` (a self-signed code-signing certificate in the
+login keychain).
 
 ## Configuration
 
 Open **Settings…** from the menu-bar icon: target language, LLM base URL, model and API key, and the shortcut.
-Settings are stored in the app's config directory (`~/Library/Application Support/com.tapslate.desktop/` on
-macOS, `%APPDATA%\com.tapslate.desktop\` on Windows). No endpoint or key is built into release builds.
+Settings are stored in `~/Library/Application Support/com.tapslate.desktop/`. No endpoint or key is built into release builds.
 
 For development, the `dev-llm` cargo feature pre-fills empty settings from `~/.screentranslator/llm.properties`
 (`baseUrl=`, `apiKey=`, `model=`) at build time; never enable it for release builds.
