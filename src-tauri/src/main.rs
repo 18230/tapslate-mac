@@ -27,6 +27,7 @@ struct AppState {
     results: Mutex<HashMap<String, Vec<u8>>>,
     cancel: Mutex<Arc<AtomicBool>>,
     job: AtomicU64,
+    cap_gen: AtomicU64,
     open: AtomicBool,
 }
 
@@ -37,7 +38,7 @@ fn png_fast(img: &RgbaImage) -> Vec<u8> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use image::ImageEncoder;
     let mut out = Vec::with_capacity((img.width() * img.height()) as usize);
-    let _ = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub)
+    let _ = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter)
         .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8);
     out
 }
@@ -93,10 +94,25 @@ fn close_overlays(app: &AppHandle) {
     std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(500)); trim_memory(); });
 }
 
-/// Freezes every display: captures it at native resolution and covers it with a selection overlay.
+/// Freezes every display (or the active display in fullscreen mode) and opens the selection/translation overlay.
 fn start_capture(app: &AppHandle) {
+    launch_capture(app, false);
+}
+
+fn start_fullscreen_capture(app: &AppHandle) {
+    launch_capture(app, true);
+}
+
+fn launch_capture(app: &AppHandle, auto_full: bool) {
     let st = app.state::<AppState>();
-    if st.open.swap(true, Ordering::Relaxed) { close_overlays(app); return; }
+    if auto_full {
+        if st.open.load(Ordering::Relaxed) { close_overlays(app); }
+        st.open.store(true, Ordering::Relaxed);
+    } else if st.open.swap(true, Ordering::Relaxed) {
+        close_overlays(app);
+        return;
+    }
+    let gen = st.cap_gen.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(target_os = "macos")]
     if !mac::has_capture_access() {
         mac::request_capture_access();
@@ -104,17 +120,43 @@ fn start_capture(app: &AppHandle) {
         open_settings(app, true);
         return;
     }
-    // Load the OCR models while the user drags a region (they are dropped again after an idle minute).
-    { let ocr = st.ocr.clone(); std::thread::spawn(move || { let _ = ocr.warm(); }); }
+    let cursor = if auto_full { app.cursor_position().ok() } else { None };
+    let tmons_hint = if auto_full { app.available_monitors().unwrap_or_default() } else { vec![] };
     let app = app.clone();
     std::thread::spawn(move || {
+        if auto_full {
+            // Give the menu-bar dropdown time to close before capturing the screen.
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            let st = app.state::<AppState>();
+            if !st.open.load(Ordering::Relaxed) || st.cap_gen.load(Ordering::Relaxed) != gen { return; }
+        }
         let monitors = xcap::Monitor::all().unwrap_or_default();
+        let target_monitors: Vec<&xcap::Monitor> = if auto_full && monitors.len() > 1 {
+            let active_tmon = cursor.and_then(|c| {
+                tmons_hint.iter().find(|m| {
+                    let p = m.position(); let s = m.size();
+                    c.x >= p.x as f64 && c.x < (p.x + s.width as i32) as f64 && c.y >= p.y as f64 && c.y < (p.y + s.height as i32) as f64
+                })
+            });
+            let picked = active_tmon.and_then(|tm| {
+                let s = tm.scale_factor(); let p = tm.position();
+                let lx = (p.x as f64 / s) as i32; let ly = (p.y as f64 / s) as i32;
+                monitors.iter().min_by_key(|m| {
+                    let x = m.x().unwrap_or(0); let y = m.y().unwrap_or(0);
+                    ((lx - x).abs() + (ly - y).abs()).min((p.x - x).abs() + (p.y - y).abs())
+                })
+            }).or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false))).or_else(|| monitors.first());
+            picked.into_iter().collect()
+        } else {
+            monitors.iter().collect()
+        };
         let mut caps = vec![];
-        for m in &monitors {
+        for m in target_monitors {
             if let Ok(img) = m.capture_image() {
                 let x = m.x().unwrap_or(0); let y = m.y().unwrap_or(0);
-                let img = RgbaImage::from_raw(img.width(), img.height(), img.into_raw()).unwrap();
-                caps.push((x, y, img));
+                if let Some(img) = RgbaImage::from_raw(img.width(), img.height(), img.into_raw()) {
+                    caps.push((x, y, img));
+                }
             }
         }
         if caps.is_empty() {
@@ -133,9 +175,15 @@ fn start_capture(app: &AppHandle) {
         let origins: Vec<(i32, i32, u32, u32)> = caps.iter().map(|c| (c.0, c.1, c.2.width(), c.2.height())).collect();
         // Move the captures into the shots (no second copy of every display).
         let shots: Vec<Shot> = caps.into_iter().zip(pngs).map(|(c, png)| Shot { img: c.2, png }).collect();
-        *app.state::<AppState>().shots.lock().unwrap() = shots;
+        {
+            let st = app.state::<AppState>();
+            if !st.open.load(Ordering::Relaxed) || st.cap_gen.load(Ordering::Relaxed) != gen { return; }
+            *st.shots.lock().unwrap() = shots;
+        }
         let a2 = app.clone();
         let _ = app.run_on_main_thread(move || {
+            let st = a2.state::<AppState>();
+            if !st.open.load(Ordering::Relaxed) || st.cap_gen.load(Ordering::Relaxed) != gen { return; }
             let tmons = a2.available_monitors().unwrap_or_default();
             for (i, (x, y, pw, ph)) in origins.iter().enumerate() {
                 // Match the captured display to a window-system monitor (xcap reports points on macOS, pixels on Windows).
@@ -146,7 +194,8 @@ fn start_capture(app: &AppHandle) {
                 });
                 if let Some(m) = m { eprintln!("[cap] xcap {i}: origin=({x},{y}) px={pw}x{ph}; tauri: pos={:?} size={:?} scale={}", m.position(), m.size(), m.scale_factor()); }
                 let (pos, size) = match m { Some(m) => (*m.position(), *m.size()), None => (PhysicalPosition::new(*x, *y), PhysicalSize::new(*pw, *ph)) };
-                let b = WebviewWindowBuilder::new(&a2, format!("overlay{i}"), WebviewUrl::App(format!("overlay.html?i={i}").into()))
+                let url = if auto_full { format!("overlay.html?i={i}&full=1") } else { format!("overlay.html?i={i}") };
+                let b = WebviewWindowBuilder::new(&a2, format!("overlay{i}"), WebviewUrl::App(url.into()))
                     .decorations(false).transparent(true).resizable(false).always_on_top(true).skip_taskbar(true).shadow(false)
                     .visible(false).focused(true).title("Tapslate");
                 if let Ok(w) = b.build() {
@@ -165,17 +214,16 @@ fn open_settings(app: &AppHandle, perm: bool) {
     let url = if perm { "settings.html?perm=1" } else { "settings.html" };
     let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
-        .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
-        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build()
-        .map(|w| { let _ = w.set_focus(); });
+        .title(i18n::t(&loc, "settings_title"))
+        .inner_size(520.0, 600.0).resizable(false).visible(false).center().focused(true).build();
 }
 
 fn capture_failed(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") { let _ = w.show(); let _ = w.set_focus(); let _ = w.eval("showCaptureError()"); return; }
     let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html?capfail=1".into()))
-        .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
-        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build();
+        .title(i18n::t(&loc, "settings_title"))
+        .inner_size(520.0, 600.0).resizable(false).visible(false).center().focused(true).build();
 }
 
 // ---------------- commands ----------------
@@ -184,6 +232,28 @@ fn capture_failed(app: &AppHandle) {
 fn overlay_ready(window: tauri::WebviewWindow) {
     let _ = window.show(); let _ = window.set_focus();
     #[cfg(target_os = "macos")] mac::raise(&window);
+}
+
+static SETTINGS_CHROME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[tauri::command]
+fn settings_ready(window: tauri::WebviewWindow, height: f64, win_h: f64) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let cur_outer_h = window.outer_size().map(|s| s.height as f64 / scale).unwrap_or(win_h);
+    let chrome = if win_h > 0.0 { (cur_outer_h - win_h).clamp(0.0, 80.0) } else { 0.0 };
+    SETTINGS_CHROME.store(chrome.round() as u32, Ordering::Relaxed);
+    let target = (height + chrome).clamp(320.0, 1200.0);
+    let _ = window.set_size(tauri::LogicalSize::new(520.0, target));
+    let _ = window.center();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+#[tauri::command]
+fn set_settings_height(window: tauri::WebviewWindow, height: f64) {
+    let chrome = SETTINGS_CHROME.load(Ordering::Relaxed) as f64;
+    let target = (height + chrome).clamp(320.0, 1200.0);
+    let _ = window.set_size(tauri::LogicalSize::new(520.0, target));
 }
 
 /// Shrinks the overlay to the result frame: (x, y, w, h) in CSS px relative to the overlay's current origin.
@@ -227,10 +297,14 @@ async fn translate(app: AppHandle, index: usize, x: f64, y: f64, w: f64, h: f64,
     if !cfg.is_complete() { return Err("llm_config".into()); }
     let orig_png = png_fast(&crop);
     let ocr = st.ocr.clone();
+    let cancel_check = cancel.clone();
     let t0 = std::time::Instant::now();
     let res = tauri::async_runtime::spawn_blocking(move || tapslate_core::pipeline::translate(&ocr, &crop, &target, &cfg, &*cancel)).await.map_err(|e| e.to_string())?;
     match res {
         Ok(out) => {
+            if cancel_check.load(Ordering::Relaxed) || !st.open.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
             let png = png_fast(&out.image);
             st.results.lock().unwrap().insert(format!("result/{job}"), png);
             st.results.lock().unwrap().insert(format!("orig/{job}"), orig_png);
@@ -315,16 +389,12 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     let st = app.state::<AppState>();
     let (loc, sc) = { let s = st.settings.lock().unwrap(); (i18n::resolve(&s.ui_lang), s.shortcut.clone()) };
     let tr = MenuItem::with_id(app, "translate", i18n::t(&loc, "translate"), true, Some(sc.as_str()))?;
+    let full = MenuItem::with_id(app, "translate_full", i18n::t(&loc, "translate_full"), true, None::<&str>)?;
     let set = MenuItem::with_id(app, "settings", i18n::t(&loc, "settings"), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", i18n::t(&loc, "quit"), true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&tr, &PredefinedMenuItem::separator(app)?, &set, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&tr, &full, &PredefinedMenuItem::separator(app)?, &set, &PredefinedMenuItem::separator(app)?, &quit])?;
     if let Some(t) = app.tray_by_id("main") { t.set_menu(Some(menu))?; }
     Ok(())
-}
-
-fn models_dir(app: &AppHandle) -> PathBuf {
-    let res = app.path().resource_dir().ok().map(|d| d.join("models/ocr"));
-    match res { Some(d) if d.join("det.onnx").exists() => d, _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/ocr") }
 }
 
 fn main() {
@@ -351,24 +421,17 @@ fn main() {
                 None => tauri::http::Response::builder().status(404).body(vec![]).unwrap(),
             }
         })
-        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
+        .invoke_handler(tauri::generate_handler![log, overlay_ready, settings_ready, set_settings_height, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
         .setup(|app| {
             // macOS keeps the regular Dock icon: clicking it (or opening the app again) shows Settings (RunEvent::Reopen).
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings = Settings::load(&settings_path);
-            let ocr = Arc::new(Ocr::new(Models::small(&models_dir(app.handle()))));
+            let ocr = Arc::new(Ocr::new(Models::system()));
             let shortcut = settings.shortcut.clone();
-            app.manage(AppState { settings: Mutex::new(settings), settings_path, ocr: ocr.clone(), shots: Mutex::new(vec![]), results: Mutex::new(HashMap::new()),
-                cancel: Mutex::new(Arc::new(AtomicBool::new(false))), job: AtomicU64::new(0), open: AtomicBool::new(false) });
-            // Fonts load in the background; OCR models load on the shortcut and are dropped after 60 s idle,
-            // so the tray app holds only a few MB between translations.
-            std::thread::spawn(move || {
-                tapslate_core::text::warm();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    if ocr.unload_if_idle(std::time::Duration::from_secs(60)) { trim_memory(); eprintln!("[mem] OCR models unloaded after idle"); }
-                }
-            });
+            app.manage(AppState { settings: Mutex::new(settings), settings_path, ocr, shots: Mutex::new(vec![]), results: Mutex::new(HashMap::new()),
+                cancel: Mutex::new(Arc::new(AtomicBool::new(false))), job: AtomicU64::new(0), cap_gen: AtomicU64::new(0), open: AtomicBool::new(false) });
+            // Warm font discovery in the background; macOS Vision runs via system frameworks without resident model weights.
+            std::thread::spawn(|| { tapslate_core::text::warm(); });
             TrayIconBuilder::with_id("main")
                 // macOS: monochrome template glyph for the menu bar; Windows/Linux: the colour app icon (a black glyph vanishes on a dark taskbar).
                 .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") { include_bytes!("../icons/tray@2x.png") as &[u8] } else { include_bytes!("../icons/64x64.png") as &[u8] })?)
@@ -379,7 +442,7 @@ fn main() {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev { open_settings(tray.app_handle(), false); }
                 })
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
-                    "translate" => start_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
+                    "translate" => start_capture(app), "translate_full" => start_fullscreen_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
                 })
                 .build(app)?;
             build_tray_menu(app.handle())?;

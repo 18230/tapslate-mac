@@ -42,14 +42,25 @@
   <button id="copy"></button><button id="x" title="Esc">×</button></div>
 <script src="i18n.js"></script>
 <script>
-const index = +new URLSearchParams(location.search).get("i") || 0;
+const params = new URLSearchParams(location.search);
+const index = +params.get("i") || 0;
+const full = params.get("full") === "1";
 const $ = id => document.getElementById(id);
 let state = "idle", start = null, rect = null, result = null, scale = 1;
 (async () => {
   setLocale(await invoke("get_locale"));
   $("hint").textContent = t("hint_select"); $("copy").textContent = t("copy"); $("x").title = t("close") + " (Esc)";
   const img = $("shot");
-  img.onload = () => { scale = img.naturalWidth / window.innerWidth; invoke("log", { msg: `overlay ${index} inner=${innerWidth}x${innerHeight} img=${img.naturalWidth}x${img.naturalHeight} dpr=${devicePixelRatio}` }); invoke("overlay_ready"); };
+  img.onload = () => {
+    scale = img.naturalWidth / window.innerWidth;
+    invoke("log", { msg: `overlay ${index} inner=${innerWidth}x${innerHeight} img=${img.naturalWidth}x${img.naturalHeight} dpr=${devicePixelRatio}` });
+    invoke("overlay_ready");
+    if (full && state === "idle") {
+      rect = { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+      drawSel();
+      run();
+    }
+  };
   img.src = ASSET + "shot/" + index + "?" + Date.now();
 })();
 
@@ -111,18 +122,26 @@ async function showResult() {
   await new Promise(r => { org.onload = r; org.onerror = r; org.src = ASSET + result.orig; });
   const BAR = 36, minW = 240;
   const below = rect.y + rect.h + BAR <= window.innerHeight;
+  const above = !below && rect.y >= BAR;
   const W = Math.max(rect.w, minW);
-  const fx = Math.min(rect.x, window.innerWidth - W), fy = below ? rect.y : rect.y - BAR;
+  const fx = Math.max(0, Math.min(rect.x, window.innerWidth - W));
+  const fy = below ? rect.y : above ? rect.y - BAR : 0;
+  const H = (below || above) ? rect.h + BAR : Math.min(rect.h, window.innerHeight);
   $("stage").style.display = "none";
-  await invoke("set_frame", { x: fx, y: fy, w: W, h: rect.h + BAR });
-  Object.assign($("result").style, { display: "block", left: (rect.x - fx) + "px", top: (below ? 0 : BAR) + "px", width: rect.w + "px", height: rect.h + "px" });
-  Object.assign($("bar").style, { display: "flex", top: (below ? rect.h : 0) + "px" });
+  if (full) {
+    $("bar").removeAttribute("data-tauri-drag-region");
+    $("status").removeAttribute("data-tauri-drag-region");
+  }
+  await invoke("set_frame", { x: fx, y: fy, w: W, h: H });
+  Object.assign($("result").style, { display: "block", left: (rect.x - fx) + "px", top: (above ? BAR : 0) + "px", width: rect.w + "px", height: rect.h + "px" });
+  Object.assign($("bar").style, { display: "flex", top: (below ? rect.h : 0) + "px", zIndex: 2 });
   $("status").textContent = t("hold", { s: (result.total_ms / 1000).toFixed(1) });
   state = "result";
 }
 const peek = on => $("result").classList.toggle("peek", on);
 $("result").addEventListener("mousedown", e => { if (e.button === 0) peek(true); });
 window.addEventListener("mouseup", () => peek(false));
+window.addEventListener("blur", () => peek(false));
 $("result").addEventListener("mouseleave", () => peek(false));
 function copy() {
   if (!result) return;

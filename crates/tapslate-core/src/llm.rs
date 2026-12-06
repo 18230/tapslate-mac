@@ -110,13 +110,40 @@ pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision: Opt
     Ok(out)
 }
 
+static AGENT_TEXT: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
+
+static AGENT_VISION: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(90)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
+
 fn call_with_retry(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Vec<(String, String)>> {
-    match call(url, cfg, lang, items, vision, limits, cancel) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            if e.downcast_ref::<crate::ocr::Cancelled>().is_some() || e.downcast_ref::<LlmError>().map_or(false, |x| x.fatal) { return Err(e); }
-            std::thread::sleep(Duration::from_millis(400));
-            call(url, cfg, lang, items, vision, limits, cancel)
+    let delays_ms = [400u64, 1000];
+    let mut attempt = 0usize;
+    loop {
+        match call(url, cfg, lang, items, vision, limits, cancel) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempt >= delays_ms.len()
+                    || e.downcast_ref::<crate::ocr::Cancelled>().is_some()
+                    || e.downcast_ref::<LlmError>().map_or(false, |x| x.fatal)
+                {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
         }
     }
 }
@@ -145,10 +172,7 @@ fn call(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option
             {"role": "user", "content": content}
         ]
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(if vision.is_none() { 60 } else { 90 })))
-        .http_status_as_error(false).build().into();
+    let agent = if vision.is_none() { &*AGENT_TEXT } else { &*AGENT_VISION };
     let resp = agent.post(url).header("Authorization", &format!("Bearer {}", cfg.api_key.trim())).send_json(&body);
     crate::ocr::check(cancel)?;
     let mut resp = match resp { Ok(r) => r, Err(e) => return Err(LlmError { msg: format!("network: {e}"), fatal: false }.into()) };
@@ -156,7 +180,15 @@ fn call(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option
     let text = resp.body_mut().with_config().limit(20 << 20).read_to_string().map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
     if !(200..300).contains(&code) {
         let hint = match code { 401 | 403 => "auth", 404 => "not_found", 429 => "rate", 500..=599 => "server", _ => "" };
-        return Err(LlmError { msg: format!("http {code} {hint}"), fatal: true }.into());
+        let fatal = !matches!(code, 408 | 429 | 500..=599);
+        let detail = serde_json::from_str::<Value>(&text).ok()
+            .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let msg = match detail {
+            Some(d) => format!("http {code} {hint}: {d}"),
+            None => format!("http {code} {hint}"),
+        };
+        return Err(LlmError { msg, fatal }.into());
     }
     parse(&text, items)
 }
@@ -188,4 +220,35 @@ pub fn parse(response: &str, items: &[String]) -> Result<Vec<(String, String)>> 
         };
         if t.trim().is_empty() { (it.clone(), String::new()) } else { (t, src) }
     }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_strips_think_and_markdown_wrapper() {
+        let resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "<think>reasoning</think>\n```json\n{\"1\": \"你好\", \"2\": \"世界\"}\n```"
+                }
+            }]
+        }).to_string();
+        let out = parse(&resp, &["Hello".into(), "World".into()]).unwrap();
+        assert_eq!(out[0].0, "你好");
+        assert_eq!(out[1].0, "世界");
+    }
+
+    #[test]
+    fn parse_falls_back_to_source_when_missing() {
+        let resp = serde_json::json!({
+            "choices": [{
+                "message": { "content": "{\"1\": \"已翻译\"}" }
+            }]
+        }).to_string();
+        let out = parse(&resp, &["One".into(), "Two".into()]).unwrap();
+        assert_eq!(out[0].0, "已翻译");
+        assert_eq!(out[1].0, "Two");
+    }
 }

@@ -16,7 +16,12 @@ fn main() -> Result<()> {
         let a = &args[i];
         let mut next = || { i += 1; args.get(i).cloned().unwrap_or_default() };
         match a.as_str() {
-            "--rect" => { let v: Vec<i32> = next().split(',').map(|s| s.trim().parse().unwrap_or(0)).collect(); rect = Some(Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3])); }
+            "--rect" => {
+                let raw = next();
+                let v: Vec<i32> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if v.len() != 4 { bail!("--rect expects x,y,w,h (got {raw:?})"); }
+                rect = Some(Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]));
+            }
             "--lang" => lang = next(), "--models" => models = next().into(), "--medium" => medium = Some(next().into()),
             "--llm" => llm_file = next().into(), "--ocr-only" => ocr_only = true, "--bench" => bench = next().parse()?, "--debug" => debug = true, "--hold" => hold = next().parse()?,
             _ => pos.push(a.clone()),

@@ -4,7 +4,7 @@
   :root { color-scheme: light dark; --bg: #f5f6f8; --card: #fff; --line: rgba(0,0,0,.08); --muted: #6b7280; --fg: #111827; --accent: #2F6BFF; }
   @media (prefers-color-scheme: dark) { :root { --bg: #17181c; --card: #222329; --line: rgba(255,255,255,.08); --muted: #9ca3af; --fg: #f3f4f6; } }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  html, body { margin: 0; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
   header { display: flex; align-items: center; gap: 12px; padding: 22px 24px 8px; }
   header img { width: 44px; height: 44px; }
   header h1 { margin: 0; font-size: 18px; font-weight: 600; } header p { margin: 2px 0 0; color: var(--muted); }
@@ -12,7 +12,7 @@
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px; margin: 12px 0; }
   .row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
   .row:last-child { border-bottom: 0; }
-  .row label { width: 120px; flex: none; }
+  .row label { width: 120px; flex: none; overflow-wrap: break-word; }
   .row .f { flex: 1; min-width: 0; }
   input, select { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--fg); font: inherit; outline: none; }
   input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,107,255,.18); }
@@ -30,6 +30,7 @@
   input.sw { width: auto; padding: 0; margin: 0; transform: scale(1.2); accent-color: var(--accent); }
 </style></head>
 <body>
+<div id="wrap">
 <header><img src="logo.png" alt=""><div><h1>Tapslate</h1><p id="howto"></p></div></header>
 <main>
   <div id="perm"><div data-i18n="s_perm"></div>
@@ -50,11 +51,25 @@
   </div>
   <div class="actions"><span id="msg"></span><button id="save" data-i18n="s_save"></button></div>
 </main>
+</div>
 <script src="i18n.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const NAMES = { "en": "English", "zh-Hans": "简体中文", "zh-Hant": "繁體中文", "ja": "日本語", "ko": "한국어", "es": "Español", "fr": "Français", "de": "Deutsch", "pt": "Português", "ru": "Русский", "ar": "العربية", "hi": "हिन्दी", "id": "Bahasa Indonesia", "vi": "Tiếng Việt", "th": "ไทย", "tr": "Türkçe", "it": "Italiano" };
-let cur;
+let cur, ready = false, lastH = 0;
+function fitHeight(initial) {
+  const h = Math.ceil($("wrap").getBoundingClientRect().height);
+  if (h <= 0) return;
+  if (initial && !ready) {
+    ready = true;
+    lastH = h;
+    invoke("settings_ready", { height: h, winH: window.innerHeight });
+  } else if (ready && h !== lastH) {
+    lastH = h;
+    invoke("set_settings_height", { height: h });
+  }
+}
+new ResizeObserver(() => { if (ready) fitHeight(false); }).observe($("wrap"));
 function pretty(sc) { const mac = !navigator.userAgent.includes("Windows"); return mac ? sc.replace(/Alt\+/g, "⌥").replace(/(Cmd|Command|Super)\+/g, "⌘").replace(/Shift\+/g, "⇧").replace(/(Ctrl|Control)\+/g, "⌃") : sc; }
 (async () => {
   const d = await invoke("get_settings"); cur = d.settings;
@@ -68,8 +83,10 @@ function pretty(sc) { const mac = !navigator.userAgent.includes("Windows"); retu
   $("autostart").checked = await invoke("get_autostart");
   if (new URLSearchParams(location.search).get("capfail")) showCaptureError();
   await recheck(false);
+  await document.fonts.ready;
+  fitHeight(true);
 })();
-function showCaptureError() { $("capfail").style.display = "block"; }
+function showCaptureError() { $("capfail").style.display = "block"; fitHeight(false); }
 $("autostart").onchange = async e => {
   try { await invoke("set_autostart", { enabled: e.target.checked }); }
   catch (err) { e.target.checked = !e.target.checked; $("msg").className = "err"; $("msg").textContent = String(err); }
@@ -78,6 +95,7 @@ async function recheck(manual) {
   const ok = await invoke("capture_status");
   $("perm").style.display = ok ? "none" : "block";
   if (manual && !ok) $("permmsg").textContent = t("s_perm_pending");
+  fitHeight(false);
   return ok;
 }
 $("permbtn").onclick = () => invoke("open_capture_settings");
@@ -95,7 +113,9 @@ $("shortcut").addEventListener("keydown", e => {
 $("save").onclick = async () => {
   const s = { ...cur, target_lang: $("target_lang").value, base_url: $("base_url").value.trim(), model: $("model").value.trim(), api_key: $("api_key").value.trim(), shortcut: $("shortcut").dataset.v, ui_lang: $("ui_lang").value };
   try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = ""; $("msg").textContent = t("s_saved");
-    if (s.ui_lang !== "auto" || true) { const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) }); }
+    const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) });
+    fitHeight(false);
+    requestAnimationFrame(() => fitHeight(false));
   } catch (e) { $("msg").className = "err"; $("msg").textContent = String(e); }
 };
 </script>

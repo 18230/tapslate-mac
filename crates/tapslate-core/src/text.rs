@@ -3,9 +3,15 @@
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use image::RgbaImage;
 use once_cell::sync::Lazy;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-pub struct Fonts { fs: FontSystem, cache: SwashCache, families: Vec<String>, weights: std::collections::HashMap<String, Vec<u16>> }
+pub struct Fonts {
+    fs: FontSystem,
+    cache: SwashCache,
+    families: HashSet<String>,
+    weights: HashMap<String, Vec<u16>>,
+}
 
 static FONTS: Lazy<Mutex<Fonts>> = Lazy::new(|| {
     let mut db = cosmic_text::fontdb::Database::new();
@@ -23,17 +29,16 @@ static FONTS: Lazy<Mutex<Fonts>> = Lazy::new(|| {
             }
         }
     }
-    let mut weights: std::collections::HashMap<String, Vec<u16>> = std::collections::HashMap::new();
+    let mut weights: HashMap<String, Vec<u16>> = HashMap::new();
     for f in db.faces() { if f.style != cosmic_text::fontdb::Style::Normal { continue; } for (n, _) in &f.families { weights.entry(n.clone()).or_default().push(f.weight.0); } }
-    let mut families: Vec<String> = db.faces().flat_map(|f| f.families.iter().map(|(n, _)| n.clone())).collect();
-    families.sort(); families.dedup();
+    let families: HashSet<String> = db.faces().flat_map(|f| f.families.iter().map(|(n, _)| n.clone())).collect();
     let fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
     Mutex::new(Fonts { fs, cache: SwashCache::new(), families, weights })
 });
 
 pub fn warm() { let _ = FONTS.lock().unwrap().families.len(); }
 
-fn pick(f: &Fonts, cands: &[&'static str]) -> Option<&'static str> { cands.iter().copied().find(|c| f.families.iter().any(|x| x == c)) }
+fn pick(f: &Fonts, cands: &[&'static str]) -> Option<&'static str> { cands.iter().copied().find(|&c| f.families.contains(c)) }
 
 /// Font family for a piece of text, by its dominant script (target language decides CJK flavour).
 fn family_for(f: &Fonts, text: &str, lang: &str) -> Option<&'static str> {

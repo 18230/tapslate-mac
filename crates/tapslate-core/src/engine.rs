@@ -18,8 +18,11 @@ static ICON_HEAD: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z]\s+[^\x00-\x7
 static PADDLE_MARK: Lazy<Regex> = Lazy::new(|| Regex::new("^(\\d{1,3}[.)]\\s*[\u{25b2}\u{25b4}\u{2022}\u{00b7}]?|[\u{25b2}\u{25b4}\u{2022}\u{00b7}])\\s*\\p{L}").unwrap());
 
 pub fn recognize(ocr: &Ocr, bmp: &RgbaImage, cancel: &dyn Cancel) -> Result<OcrResult> {
+    if bmp.width() == 0 || bmp.height() == 0 {
+        return Ok(OcrResult { lines: vec![], garbled: false, debug: String::new() });
+    }
     let lines = ocr.recognize(bmp, cancel)?;
-    let mut debug = ocr.last_timing.lock().unwrap().clone() + "\n";
+    let mut debug = ocr.last_timing.lock().map(|g| g.clone()).unwrap_or_default() + "\n";
     for l in &lines { debug += &format!("R {} {} {:.2} [{}]\n", l.bx.short(), l.script, l.score, l.text); }
     let mut out = vec![];
     let mut hs: Vec<i32> = lines.iter().map(|l| l.bx.h()).collect(); hs.sort();
@@ -49,9 +52,10 @@ pub fn recognize(ocr: &Ocr, bmp: &RgbaImage, cancel: &dyn Cancel) -> Result<OcrR
             }
         }
     }
+    let from_vision = lines.iter().any(|l| l.script == "vision");
     let texts: Vec<&str> = lines.iter().map(|l| l.text.trim()).filter(|t| !t.is_empty()).collect();
     let vis = texts.iter().filter(|t| VISION_SCRIPT.find_iter(t).count() >= 3).count();
-    let garbled = vis >= 1;
+    let garbled = !from_vision && vis >= 1;
     if garbled { debug += &format!("vision-script lines {}/{}\n", vis, texts.len()); }
     Ok(OcrResult { lines: out, garbled, debug })
 }

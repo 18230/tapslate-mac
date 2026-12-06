@@ -27,6 +27,7 @@ impl RectF {
 
 #[inline]
 pub fn px(img: &RgbaImage, x: i32, y: i32) -> u32 {
+    if img.width() == 0 || img.height() == 0 { return 0; }
     let x = x.clamp(0, img.width() as i32 - 1) as u32; let y = y.clamp(0, img.height() as i32 - 1) as u32;
     let p = img.get_pixel(x, y).0;
     ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32
@@ -46,10 +47,12 @@ pub fn mode(keys: impl Iterator<Item = u32>) -> Option<u32> {
 }
 
 pub fn crop(img: &RgbaImage, r: Rect) -> RgbaImage {
-    let l = r.l.clamp(0, img.width() as i32 - 1) as u32; let t = r.t.clamp(0, img.height() as i32 - 1) as u32;
-    let w = (r.r.min(img.width() as i32) as u32).saturating_sub(l).max(1);
-    let h = (r.b.min(img.height() as i32) as u32).saturating_sub(t).max(1);
-    image::imageops::crop_imm(img, l, t, w, h).to_image()
+    if img.width() == 0 || img.height() == 0 { return RgbaImage::new(1, 1); }
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let l = r.l.clamp(0, w - 1) as u32; let t = r.t.clamp(0, h - 1) as u32;
+    let cw = (r.r.clamp(0, w) as u32).saturating_sub(l).max(1);
+    let ch = (r.b.clamp(0, h) as u32).saturating_sub(t).max(1);
+    image::imageops::crop_imm(img, l, t, cw, ch).to_image()
 }
 
 /// Character class helpers (Kotlin's Char.isLetter etc.).
@@ -63,4 +66,27 @@ pub fn is_cjk(c: char) -> bool {
     let u = c as u32;
     (0x4E00..=0x9FFF).contains(&u) || (0x3400..=0x4DBF).contains(&u) || (0x3000..=0x303F).contains(&u) || (0x3040..=0x30FF).contains(&u)
         || (0xAC00..=0xD7AF).contains(&u) || (0xFF00..=0xFFEF).contains(&u)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_size_image_does_not_panic() {
+        let empty = RgbaImage::new(0, 0);
+        assert_eq!(px(&empty, 0, 0), 0);
+        let cropped = crop(&empty, Rect::new(-10, -10, 10, 10));
+        assert_eq!(cropped.width(), 1);
+        assert_eq!(cropped.height(), 1);
+    }
+
+    #[test]
+    fn negative_rect_crop_clamps_safely() {
+        let img = RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]));
+        let cropped = crop(&img, Rect::new(-5, -5, -1, -1));
+        assert_eq!(cropped.width(), 1);
+        assert_eq!(cropped.height(), 1);
+        assert_eq!(px(&img, 100, 100), rgb(10, 20, 30));
+    }
 }

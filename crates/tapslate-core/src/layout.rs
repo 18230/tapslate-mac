@@ -84,3 +84,21 @@ fn continues(p: &Para, l: &OcrLine) -> bool {
     if matches!(end, '.' | '。' | ':' | '：') && first.is_uppercase() && (prev.bx.r as f32) < pb.r as f32 - 1.5 * h { return false; }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_handles_cjk_hyphen_and_latin() {
+        assert_eq!(join(&["你好", "世界"]), "你好世界");
+        assert_eq!(join(&["trans-", "lation"]), "translation");
+        assert_eq!(join(&["Hello", "world"]), "Hello world");
+    }
+
+    #[test]
+    fn rtl_detection() {
+        assert!(is_rtl("مرحبا بالعالم"));
+        assert!(!is_rtl("Hello world"));
+    }
+}

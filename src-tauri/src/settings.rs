@@ -29,7 +29,13 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap())
+        std::fs::write(path, serde_json::to_string_pretty(self).unwrap())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
     pub fn llm(&self) -> LlmConfig { LlmConfig { base_url: self.base_url.clone(), api_key: self.api_key.clone(), model: self.model.clone() } }
 
