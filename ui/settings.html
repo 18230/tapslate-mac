@@ -23,17 +23,24 @@
   button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
   #msg { color: var(--muted); } #msg.err { color: #e5484d; }
   #perm { display: none; background: #fff4e5; color: #8a4b00; border: 1px solid #ffd49a; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
-  #perm button { margin-top: 8px; }
+  #perm .pbtns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  #perm button { padding: 6px 12px; } #perm small { color: inherit; opacity: .85; }
   #shortcut { cursor: pointer; }
+  #capfail { display: none; background: #fdecec; color: #9b1c1c; border: 1px solid #f5b5b5; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
+  input.sw { width: auto; padding: 0; margin: 0; transform: scale(1.2); accent-color: var(--accent); }
 </style></head>
 <body>
 <header><img src="logo.png" alt=""><div><h1>Tapslate</h1><p id="howto"></p></div></header>
 <main>
-  <div id="perm"><div data-i18n="s_perm"></div><button class="ghost" id="permbtn" data-i18n="s_perm_btn"></button></div>
+  <div id="perm"><div data-i18n="s_perm"></div>
+    <div class="pbtns"><button class="ghost" id="permbtn" data-i18n="s_perm_btn"></button><button class="ghost" id="recheck" data-i18n="s_recheck"></button><button id="relaunch" data-i18n="s_relaunch"></button></div>
+    <small id="permmsg"></small></div>
+  <div id="capfail"><div data-i18n="s_capfail"></div></div>
   <div class="card">
     <div class="row"><label data-i18n="s_target"></label><div class="f"><select id="target_lang"></select></div></div>
     <div class="row"><label data-i18n="s_shortcut"></label><div class="f"><input id="shortcut" readonly><small data-i18n="s_shortcut_hint"></small></div></div>
     <div class="row"><label data-i18n="s_ui_lang"></label><div class="f"><select id="ui_lang"></select></div></div>
+    <div class="row"><label data-i18n="s_autostart" for="autostart"></label><div class="f"><input type="checkbox" id="autostart" class="sw"></div></div>
   </div>
   <h2 data-i18n="s_service"></h2>
   <div class="card">
@@ -58,9 +65,25 @@ function pretty(sc) { const mac = !navigator.userAgent.includes("Windows"); retu
   for (const l of d.locales) if (Object.keys(I18N[l] || {}).length) $("ui_lang").add(new Option(NAMES[l] || l, l));
   for (const k of ["target_lang", "base_url", "model", "api_key", "ui_lang"]) $(k).value = cur[k] || "";
   $("shortcut").value = pretty(cur.shortcut); $("shortcut").dataset.v = cur.shortcut;
-  if (new URLSearchParams(location.search).get("perm")) $("perm").style.display = "block";
+  $("autostart").checked = await invoke("get_autostart");
+  if (new URLSearchParams(location.search).get("capfail")) showCaptureError();
+  await recheck(false);
 })();
+function showCaptureError() { $("capfail").style.display = "block"; }
+$("autostart").onchange = async e => {
+  try { await invoke("set_autostart", { enabled: e.target.checked }); }
+  catch (err) { e.target.checked = !e.target.checked; $("msg").className = "err"; $("msg").textContent = String(err); }
+};
+async function recheck(manual) {
+  const ok = await invoke("capture_status");
+  $("perm").style.display = ok ? "none" : "block";
+  if (manual && !ok) $("permmsg").textContent = t("s_perm_pending");
+  return ok;
+}
 $("permbtn").onclick = () => invoke("open_capture_settings");
+$("recheck").onclick = () => recheck(true);
+$("relaunch").onclick = () => invoke("restart_app");
+window.addEventListener("focus", () => recheck(false));
 $("shortcut").addEventListener("keydown", e => {
   e.preventDefault();
   if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;

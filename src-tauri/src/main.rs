@@ -96,7 +96,15 @@ fn start_capture(app: &AppHandle) {
                 caps.push((x, y, img));
             }
         }
-        if caps.is_empty() { app.state::<AppState>().open.store(false, Ordering::Relaxed); return; }
+        if caps.is_empty() {
+            // Nothing could be read (Windows secure desktop / UAC prompt, protected content, a lost permission):
+            // say so in Settings instead of failing silently.
+            app.state::<AppState>().open.store(false, Ordering::Relaxed);
+            eprintln!("[cap] no display could be captured ({} monitors)", monitors.len());
+            let a2 = app.clone();
+            let _ = app.run_on_main_thread(move || capture_failed(&a2));
+            return;
+        }
         let pngs: Vec<Vec<u8>> = std::thread::scope(|s| {
             let hs: Vec<_> = caps.iter().map(|(_, _, img)| s.spawn(move || png_fast(img))).collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -139,6 +147,14 @@ fn open_settings(app: &AppHandle, perm: bool) {
         .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
         .inner_size(520.0, 640.0).resizable(false).center().focused(true).build()
         .map(|w| { let _ = w.set_focus(); });
+}
+
+fn capture_failed(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") { let _ = w.show(); let _ = w.set_focus(); let _ = w.eval("showCaptureError()"); return; }
+    let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
+    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html?capfail=1".into()))
+        .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
+        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build();
 }
 
 // ---------------- commands ----------------
@@ -244,10 +260,34 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 #[tauri::command]
 fn show_settings(app: AppHandle) { close_overlays(&app); open_settings(&app, false); }
 
+/// Asks macOS for Screen Recording (this is what adds Tapslate to the Privacy list), then opens that pane.
 #[tauri::command]
 fn open_capture_settings() {
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+    {
+        if !mac::has_capture_access() { mac::request_capture_access(); }
+        let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+    }
+}
+
+/// Whether the screen can be read (always true off macOS). A fresh grant often reads false until a restart.
+#[tauri::command]
+fn capture_status() -> bool {
+    #[cfg(target_os = "macos")] { mac::has_capture_access() }
+    #[cfg(not(target_os = "macos"))] { true }
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) { app.restart(); }
+
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> bool { use tauri_plugin_autostart::ManagerExt; app.autolaunch().is_enabled().unwrap_or(false) }
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let m = app.autolaunch();
+    (if enabled { m.enable() } else { m.disable() }).map_err(|e| e.to_string())
 }
 
 fn build_tray_menu(app: &AppHandle) -> tauri::Result<()> {
@@ -273,6 +313,8 @@ fn main() {
     #[cfg(not(target_os = "macos"))]
     { builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_settings(app, false))); }
     builder
+        // Optional launch at login (toggle in Settings); a login launch passes --autostart and stays in the tray.
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _sc, ev| {
             if ev.state == ShortcutState::Pressed { start_capture(app); }
@@ -288,7 +330,7 @@ fn main() {
                 None => tauri::http::Response::builder().status(404).body(vec![]).unwrap(),
             }
         })
-        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings])
+        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
         .setup(|app| {
             // macOS keeps the regular Dock icon: clicking it (or opening the app again) shows Settings (RunEvent::Reopen).
             let settings_path = app.path().app_config_dir()?.join("settings.json");
@@ -322,7 +364,13 @@ fn main() {
             build_tray_menu(app.handle())?;
             if let Err(e) = app.global_shortcut().register(shortcut.as_str()) { eprintln!("shortcut {shortcut}: {e}"); }
             // Launching the app (Dock, Launchpad, Finder, Start menu) always shows Settings; closing it leaves the tray app running.
-            open_settings(app.handle(), false);
+            // macOS lists an app under Privacy → Screen Recording only after it asks: ask once at launch when missing.
+            #[cfg(target_os = "macos")]
+            let perm = if mac::has_capture_access() { false } else { mac::request_capture_access(); true };
+            #[cfg(not(target_os = "macos"))]
+            let perm = false;
+            let at_login = std::env::args().any(|a| a == "--autostart");
+            if perm || !at_login { open_settings(app.handle(), perm); }
             Ok(())
         })
         .build(tauri::generate_context!())
